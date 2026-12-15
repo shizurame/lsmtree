@@ -4,56 +4,47 @@ A C++20 implementation of a **Log-Structured Merge-Tree (LSM Tree)** storage eng
 
 ## Overview
 
-This project implements a write-optimized key-value storage engine using LSM Tree architecture. It's designed as a learning project to understand how modern database systems achieve high write throughput while maintaining durability and acceptable read performance.
+This project implements a write-optimized key-value storage engine using LSM Tree architecture. It is a learning project: single-threaded, with no in-memory caching of on-disk tables, built to get the core mechanics right (read order, tombstones, crash-safe compaction, bloom filters) and to measure them honestly.
 
 ## Features
 
-- **In-Memory MemTable**: Fast writes using `std::map` for sorted key-value storage
-- **Write-Ahead Log (WAL)**: Ensures durability and crash recovery with automatic truncation
-- **Block-Based SSTables**: Industry-standard binary format with 4KB blocks and indexing
-- **Bloom Filters**: Probabilistic data structure to optimize read performance (~90% reduction in unnecessary I/O)
-- **Multi-Level Compaction**: Automatic background compaction with size-tiered strategy
-- **Range Queries**: Efficient scan operations with multi-level merging
-- **YCSB-Style Benchmarking**: Comprehensive performance testing with 4 workload types
-- **JSON Configuration**: Flexible runtime configuration with feature flags
-- **Tombstone Markers**: Proper delete semantics without immediate data removal
-- **Comprehensive Tests**: 50+ unit and integration tests with Google Test
-- **Crash Recovery**: WAL replay with proper handling of edge cases
+- **MemTable**: sorted in-memory writes (`std::map`)
+- **Write-Ahead Log**: every write is logged before it is applied; replayed on startup, truncated after a flush
+- **Block-based SSTables**: ~4 KB data blocks, a block index and a footer (a plain-text format is also available)
+- **Bloom filters**: one per SSTable, sized from its key count for a target false-positive rate (1% by default)
+- **Size-tiered compaction**: runs synchronously after a flush once a level holds 4 tables; tombstones are kept until the last level
+- **Crash-safe table writes**: write to a temp file → fsync → rename → fsync directory; compaction deletes inputs only after its output is durable
+- **Range queries** merged across the MemTable and every level
+- **Benchmark with a read-correctness check**: every read is verified against what was written
+- **100 Google Test tests**, run in CI with GCC, Clang and sanitizers
 
 ## Architecture
 
-The engine consists of several key components:
+- **LSMEngine**: public API and flush/compaction scheduling
+- **MemTable**: in-memory sorted map of the newest writes
+- **WALWriter**: write-ahead log for crash recovery
+- **table_files**: read order, lookup, scan and compaction logic shared by both table formats, plus durable file commits
+- **BlockSSTable / SSTable**: the block-based and plain-text on-disk formats
+- **BloomFilter**: per-table filter that lets lookups skip tables that cannot hold a key
 
-- **LSMEngine**: Main orchestration layer coordinating all components
-- **MemTable**: In-memory sorted map for active writes
-- **WALWriter**: Write-ahead logging for crash recovery
-- **SSTable**: Persistent sorted table on disk
-- **BloomFilter**: Reduces unnecessary disk reads
-- **SSTableIterator**: Sequential iteration through SSTable files
-
-For detailed architecture information, see [Architecture.md](Architecture.md).
+For details (on-disk layout, recency invariant, compaction rules, durability), see [Architecture.md](Architecture.md).
 
 ## Build Requirements
 
-- **C++20** compatible compiler (GCC 10+, Clang 12+, or MSVC 2019+)
+- **C++20** compiler. CI builds and tests with GCC 14 and Clang 18 on Ubuntu 24.04 and Apple Clang on macOS.
 - **CMake** 3.15 or higher
-- **Operating System**: Linux, macOS, or Windows
+- **Operating system**: Linux or macOS (POSIX `fsync`/`rename`; Windows is not supported)
 
 ## Building the Project
 
 ```bash
-# Clone the repository
-git clone <your-repo-url>
+git clone https://github.com/shizurame/lsmtree.git
 cd lsmtree
+cmake -S . -B build          # Release build by default
+cmake --build build -j
+ctest --test-dir build       # run the test suite
 
-# Create build directory
-mkdir build && cd build
-
-# Configure and build
-cmake ..
-make
-
-# The executable will be at: build/lsm_cli
+# Executables: build/lsm_cli, build/lsm_benchmark
 ```
 
 ## Usage
@@ -107,62 +98,62 @@ LSM Configuration:
   Base Directory: data
   Flush Threshold: 100
   Max Levels: 5
-  Bloom Filter Size: 1024
+  Compaction Trigger: 4 tables/level
+  Bloom False-Positive Rate: 0.010000
+  Block-Based Format: enabled
 > exit
 ```
 
 ## Configuration
 
-The engine is configured via JSON file (`resources/lsm_config.json`):
+The CLI reads a JSON file (`resources/lsm_config.json` by default). Every key is optional; a missing or invalid value keeps its default.
 
 ```json
 {
   "baseDir": "data",
   "flushThreshold": 100,
   "maxLevels": 5,
-  "bloomFilterSize": 1024
+  "compactionTrigger": 4,
+  "bloomFalsePositiveRate": 0.01,
+  "useBlockBasedFormat": true
 }
 ```
 
-**Configuration Options:**
-- **baseDir**: Directory for data storage (SSTables and WAL)
-- **flushThreshold**: Number of entries before MemTable flushes to disk
-- **maxLevels**: Depth of SSTable compaction hierarchy
-- **bloomFilterSize**: Size of bloom filter bit array (affects false positive rate)
+- **baseDir**: directory for the WAL and SSTables
+- **flushThreshold**: MemTable entries before it is flushed to a level-0 SSTable
+- **maxLevels**: number of SSTable levels
+- **compactionTrigger**: a level is merged into the next once it holds this many tables
+- **bloomFalsePositiveRate**: target false-positive rate of each SSTable's bloom filter, which is sized from that table's key count
+- **useBlockBasedFormat**: block-based `.blk` tables (default) or plain-text `.dat` tables
 
-**Using Custom Config:**
 ```bash
-# Use default config
-./lsm_cli
-
-# Use custom config
+./lsm_cli                              # uses ./resources/lsm_config.json
 ./lsm_cli /path/to/custom_config.json
 ```
 
 ## How It Works
 
-### Write Path
-1. Write operation is logged to WAL (durability)
-2. Key-value pair is inserted into MemTable (in-memory)
-3. When MemTable reaches threshold, flush to SSTable (Level 0)
-4. Bloom filter is created for the new SSTable
-5. Auto-compaction triggers if level thresholds are exceeded
+### Write path
+1. The operation is appended to the WAL, then applied to the MemTable.
+2. When the MemTable reaches `flushThreshold` entries it is written as a new level-0 SSTable with its bloom filter (temp file → fsync → rename → fsync directory), then the WAL is truncated.
+3. Any level holding `compactionTrigger` tables is merged into the next level.
 
-### Read Path
-1. Check MemTable first (most recent data)
-2. If not found, search SSTables from newest to oldest
-3. Use bloom filters to skip SSTables that definitely don't contain the key
-4. Return value or empty string if not found
+### Read path
+1. MemTable first.
+2. Then SSTables in recency order: level 0 to the deepest level, and within a level the highest file id first.
+3. Each table's bloom filter is checked before the table is read.
+4. The first version found decides. A tombstone means "deleted" and ends the search.
 
-### Delete Path
-1. Delete is logged to WAL
-2. Tombstone marker is inserted into MemTable
-3. Physical deletion happens during compaction
+### Delete path
+1. A tombstone is logged and written like any other value.
+2. Compaction keeps tombstones until data reaches the last level, where the tombstone and the values it hides are dropped together.
 
-### Crash Recovery
-1. On startup, WAL is replayed
-2. MemTable is reconstructed from WAL entries
-3. Normal operations resume
+### Crash recovery
+1. On startup, leftover `*.tmp` files from an interrupted write are removed.
+2. The WAL is replayed into the MemTable.
+3. Tables are always complete: they only appear under their real name after being fsynced.
+
+The WAL is flushed to the OS on every write but not fsynced, so writes survive a process crash but recent ones can be lost on power failure. See [Limitations](#limitations).
 
 ## Project Structure
 
@@ -170,86 +161,103 @@ The engine is configured via JSON file (`resources/lsm_config.json`):
 lsmtree/
 ├── src/
 │   ├── engine/
-│   │   ├── lsm_engine.h/cpp      # Main engine
-│   │   ├── memtable.h/cpp        # In-memory table
-│   │   ├── sstable.h/cpp         # Persistent table
-│   │   ├── sstableiterator.h/cpp # SSTable iterator
-│   │   └── wal_writer.h/cpp      # Write-ahead log
-│   ├── utils/
-│   │   └── bloom_filter.h        # Bloom filter
-│   ├── benchmark/
-│   │   └── benchmark.cpp         # YCSB-style benchmarks
-│   ├── config/
-│   │   └── lsm_config.h          # Configuration loader
-│   └── cli/
-│       └── main.cpp              # CLI application
-├── data/                         # Runtime data (created on first run)
-│   ├── wal.log                  # Write-ahead log
-│   └── ssTables/                # SSTable hierarchy
-│       ├── 0/                   # Level 0 (newest)
-│       ├── 1/                   # Level 1
-│       └── ...
-├── tests/                        # Comprehensive test suite
-│   ├── memtable_test.cpp        # MemTable unit tests
-│   ├── bloom_filter_test.cpp    # Bloom filter tests
-│   ├── wal_test.cpp             # WAL tests
-│   ├── integration_test.cpp     # End-to-end tests
-│   ├── range_query_test.cpp     # Range query tests
-│   └── config_test.cpp          # Configuration tests
-├── resources/
-│   └── lsm_config.json          # Default configuration
-├── CMakeLists.txt               # Build configuration
-├── README.md                    # This file
-└── Architecture.md              # Detailed architecture docs
+│   │   ├── lsm_engine.h/cpp       # Public API, flush and compaction scheduling
+│   │   ├── memtable.h/cpp         # In-memory table
+│   │   ├── wal_writer.h/cpp       # Write-ahead log
+│   │   ├── table_files.h/cpp      # Read order, lookup/scan/compaction, durable commits
+│   │   ├── block_sstable.h/cpp    # Block-based SSTable format
+│   │   ├── block.h/cpp            # 4 KB data block
+│   │   ├── sstable.h/cpp          # Plain-text SSTable format
+│   │   └── sstableiterator.h/cpp  # Line iterator for plain-text tables
+│   ├── utils/bloom_filter.h       # Per-table bloom filter
+│   ├── config/lsm_config.h        # JSON configuration
+│   ├── benchmark/benchmark.cpp    # Workloads with read-correctness check
+│   └── cli/main.cpp               # Interactive CLI
+├── tests/                         # Google Test suites (see tests/README.md)
+├── bench/
+│   ├── run.sh                     # Repeats the benchmark and prints medians
+│   └── results/                   # Raw output behind the numbers below
+├── resources/lsm_config.json
+└── .github/workflows/ci.yml       # GCC, Clang, Apple Clang, ASan+UBSan
 ```
 
-## Performance Benchmarks
+At runtime: `<baseDir>/wal.log` and `<baseDir>/ssTables/<level>/sstable_<id>.blk` (+ `.bloom`).
 
-The engine includes a comprehensive YCSB-style benchmarking suite with 4 standard workload types.
+## Performance
 
-### Running Benchmarks
+### How it was measured
+
+- **Machine:** Apple M3 (8 cores), 8 GB RAM, internal SSD, macOS 27.2.1. Not otherwise idle-controlled.
+- **Build:** Apple Clang 21, CMake Release (`-O3 -DNDEBUG`), commit `297c00d` (later commits change only the order in which compaction deletes its inputs, and documentation).
+- **Engine settings:** block-based tables, flush every 100 entries, compaction at 4 tables/level, 5 levels, bloom target 1%.
+- **Data:** 100-byte random values, 13-byte keys. Workloads A, B, D and M first load `n/2` keys (untimed); C starts empty. Key choice is uniform (YCSB proper uses a zipfian distribution).
+- **Timing:** single thread; each operation timed around the engine call only. Throughput = operations ÷ total time inside engine calls. The working set (about 1 MB at 10,000 ops, 11 MB at 100,000) stays in the OS page cache, so these are not disk-bound reads.
+- **Correctness:** every read during a run is checked against what was written, then every written key plus 1,000 never-written keys are read back. Any wrong answer fails the run.
+- **Repeats:** `bench/run.sh build 5 … -n 10000` and `bench/run.sh build 3 … -n 100000`; tables show medians. Raw output for every run: [`bench/results/m3-n10000.txt`](bench/results/m3-n10000.txt), [`bench/results/m3-n100000.txt`](bench/results/m3-n100000.txt).
+
+### Results: 10,000 operations per workload (median of 5 runs)
+
+| Workload | Mix | Throughput | p50 | p99 | Max |
+|----------|-----|-----------:|----:|----:|----:|
+| A | 50% read / 50% update | 4,324 ops/s | 215 µs | 484 µs | 47 ms |
+| B | 95% read / 5% update | 3,430 ops/s | 301 µs | 406 µs | 20 ms |
+| C | 100% insert | 7,382 ops/s | 22 µs | 4.9 ms | 56 ms |
+| D | 95% read of newest 20% / 5% insert | 4,168 ops/s | 256 µs | 333 µs | 20 ms |
+| M | 100% read of keys never written | 3,931 ops/s | 251 µs | 307 µs | 0.6 ms |
+
+All 25 runs: every read correct. Across the 5 runs each workload's throughput stayed within 3% of its median.
+
+### Results: 100,000 operations per workload (median of 3 runs)
+
+| Workload | Throughput | p50 | p99 | Max |
+|----------|-----------:|----:|----:|----:|
+| A | 2,004 ops/s | 320 µs | 1.2 ms | 219 ms |
+| B | 1,280 ops/s | 844 µs | 1.1 ms | 243 ms |
+| C | 7,264 ops/s | 22 µs | 4.1 ms | 227 ms |
+| D | 1,520 ops/s | 809 µs | 955 µs | 120 ms |
+| M | 1,524 ops/s | 643 µs | 835 µs | 32 ms |
+
+All 15 runs: every read correct. Throughput within 6% of the median across runs.
+
+**Reading the numbers:**
+- **Reads cost ~200–300 µs at 10,000 ops and ~650–850 µs at 100,000 ops** because nothing is cached in memory: each lookup lists the level directories, then for every table it checks reads the whole bloom filter file and, if needed, the table's footer, index and one block. Bloom files grow with the table (the last-level table's filter is ~60 KB at 100,000 ops), so read cost grows with data size. This is the engine's main weakness. A table cache that keeps filters and indexes in memory is the next improvement to make.
+- **Inserts do not slow down with size** (7,382 vs 7,264 ops/s), but the worst-case insert grows (56 ms → 227 ms) because merging into the last level rewrites the whole last level.
+- **Inserts take ~22 µs at the median.** One insert in 100 triggers a flush, which writes and fsyncs a table (`F_FULLFSYNC` on macOS, which also flushes the drive's cache) and sometimes a compaction, all on the writing thread. That is what the p99 (4.9 ms) and max (56 ms) reflect.
+- Workload M has no long tail because it never writes, so it never flushes or compacts.
+
+### Bloom filters (measured)
+
+Counted by the engine during the same runs (`tablefs::readStats()`), summed over the 5 runs at 10,000 ops unless noted:
+
+| Workload | SSTable probes | Skipped by bloom filter | False positives (of tables without the key) |
+|----------|---------------:|------------------------:|--------------------------------------------:|
+| M (absent keys) | 250,000 | 247,365 (98.9%) | 2,635 (1.05%) |
+| M at 100,000 ops (3 runs) | 2,400,000 | 2,375,502 (99.0%) | 24,498 (1.02%) |
+| A | 105,335 | 79,595 (75.6%) | 835 (1.04%) |
+| B | 189,415 | 140,890 (74.4%) | 1,580 (1.11%) |
+| D | 120,505 | 74,535 (61.9%) | 725 (0.96%) |
+
+A skipped probe avoids reading that table's footer, index and data block. The bloom filter
+file itself is still read from disk on every probe, so this is not the same as a ~99%
+reduction in total I/O. The measured false-positive rate matches the 1% target.
+
+### Running benchmarks
 
 ```bash
-# Build benchmark executable
-cd build
-cmake ..
-make lsm_benchmark
-
-# Run all workloads
-./lsm_benchmark
-
-# Run specific workload with custom parameters
-./lsm_benchmark -w A -n 10000 -v 100
+./build/lsm_benchmark                      # all workloads, 10,000 ops each
+./build/lsm_benchmark -w B -n 100000       # one workload
+./build/lsm_benchmark -h                   # options: value size, flush threshold, compaction trigger, bloom rate, --plain
+bench/run.sh build 5 bench/results/out.txt -n 10000   # repeat and take medians
 ```
 
-### Benchmark Results
-
-**Test Configuration:**
-- Operations: 10,000 per workload
-- Value Size: 100 bytes
-- Flush Threshold: 100 entries
-- Platform: Apple Silicon (M-series)
-
-| Workload | Description | Throughput | p50 Latency | p99 Latency |
-|----------|-------------|------------|-------------|-------------|
-| **Workload A** | Read-Heavy (50% read, 50% update) | ~34K ops/sec | 0.024 ms | 0.036 ms |
-| **Workload B** | Read-Mostly (95% read, 5% update) | ~41K ops/sec | 0.021 ms | 0.032 ms |
-| **Workload C** | Write-Heavy (100% insert) | ~28K ops/sec | 0.025 ms | 0.912 ms |
-| **Workload D** | Read-Latest (95% read, 5% insert) | ~48K ops/sec | 0.021 ms | 0.029 ms |
-
-**Key Observations:**
-- Read-latest workload performs best (~48K ops/sec) due to MemTable cache hits
-- Sub-millisecond p99 latencies for read-heavy workloads
-- Write-heavy workload shows higher p99 due to flush and compaction overhead
-- Bloom filters effectively reduce unnecessary disk I/O by ~90%
-- Block-based format with sparse indexing enables efficient binary search
+The benchmark exits with status 2 if any read returns a wrong value.
 
 ### Complexity Analysis
 
 | Operation | Time Complexity | Notes |
 |-----------|----------------|-------|
 | PUT | O(log n) | MemTable uses std::map |
-| GET | O(log n + k·m) | May need to check multiple SSTables |
+| GET | O(log n + t) table probes | t = number of SSTables (bounded by compaction); each probe reads a bloom filter, and a table read only on a bloom hit |
 | DELETE | O(log n) | Writes tombstone marker |
 | Flush | O(n log n) | Serializing sorted MemTable |
 | Compaction | O(k·n log n) | Merging k files with n entries each |
@@ -258,63 +266,62 @@ make lsm_benchmark
 
 ## Testing
 
-Comprehensive test suite using Google Test framework with 50+ tests.
-
-**Test Coverage:**
-- MemTable operations (10 tests)
-- Bloom filter functionality (9 tests)
-- Write-Ahead Log (8 tests)
-- Integration tests (10 tests)
-- Range queries (11 tests)
-- Configuration loading (7 tests)
+100 Google Test tests across 8 suites; see [tests/README.md](tests/README.md) for the breakdown.
+`tests/storage_test.cpp` covers the on-disk path end to end and runs each case against both
+table formats: read-back after flush, restart and compaction; read order by level and file id;
+deletes across levels, within a level and in the MemTable; a compaction whose output cannot be
+written; stale temp files; values larger than a block; and the bloom filter's false-positive
+rate on a 10,000-key table.
 
 ```bash
-# Build and run all tests
-cd build
-cmake ..
-make
-ctest --verbose
-
-# Run specific test suite
-./memtable_test
-./range_query_test
-./config_test
+ctest --test-dir build --output-on-failure
+./build/storage_test --gtest_filter='*Delete*'   # one group
 ```
+
+CI (`.github/workflows/ci.yml`) runs the suite with GCC 14 and Clang 18 on Ubuntu, Apple Clang
+on macOS, and under AddressSanitizer + UndefinedBehaviorSanitizer.
 
 ## Design Decisions & Trade-offs
 
-This is an educational project with intentional scope boundaries:
+**Included:**
+- Block-based binary SSTables with a sparse block index
+- Size-tiered compaction (simpler than leveled), run synchronously after flushes
+- Write-ahead log with truncation after each flush
+- Per-table bloom filters sized for a target false-positive rate
+- Crash-safe table and compaction writes (temp file, fsync, rename)
+- Range queries
 
-**What's Included:**
-- ✅ Block-based binary format (industry standard)
-- ✅ Size-tiered compaction (simpler than leveled)
-- ✅ Write-ahead logging with truncation
-- ✅ Comprehensive benchmarking suite
-- ✅ Range query support
-- ✅ Bloom filter optimization
+**Intentionally excluded:**
+- Concurrency (single-threaded by design)
+- Block/table caching: every lookup reads bloom filters and indexes from disk
+- Compression, checksums, MVCC/snapshots
+- Leveled compaction
 
-**Intentionally Excluded (for scope management):**
-- ❌ Concurrent access (single-threaded by design)
-- ❌ Compression (adds complexity without much learning value)
-- ❌ Leveled compaction (size-tiered is sufficient)
-- ❌ MVCC/snapshots (very complex, diminishing returns)
-- ❌ Block cache (LRU) - future enhancement
-- ❌ Complex type system (string keys/values only)
+## Limitations
 
-## Future Enhancements
+- **Read cost.** Nothing is cached between reads. Each `get` lists the level directories and opens each candidate table's bloom filter, footer/index and block. With the data set in the OS page cache, a read took ~200–300 µs at 10,000 ops and ~650–850 µs at 100,000 ops (see [Performance](#performance)). A table cache holding bloom filters and indexes in memory is the obvious next step.
+- **WAL durability.** The WAL is flushed to the OS on every write but not fsynced. Writes survive a process crash; writes since the last flush can be lost on power failure or an OS crash. SSTables and compaction outputs are fsynced.
+- **Key/value format.** The WAL is space-separated text, so keys must not contain spaces or newlines (plain-text tables also forbid tabs). `__TOMBSTONE__` is a reserved value, and an empty value reads the same as a missing key.
+- **No checksums.** Corruption inside a table is not detected.
+- **Platform.** POSIX only.
 
-Potential improvements:
+## Correctness Fixes (December 2026)
 
-- [x] Range query support (`scan(startKey, endKey)`)
-- [x] Configuration file support (JSON)
-- [x] Comprehensive test coverage (55 tests)
-- [x] YCSB-style benchmarking suite with 4 workload types
-- [x] Block-based SSTable format (4KB blocks with indexing)
-- [ ] Thread-safe concurrent operations
-- [ ] Leveled compaction strategy
-- [ ] Compression (Snappy, LZ4)
-- [ ] MemTable as SkipList
-- [ ] Block cache (LRU) for hot data
+A review of the original version found that it could not be trusted with data. Each item below
+was fixed with a test that failed before the fix (see the commit history on `fix-correctness`):
+
+| Problem | Effect | Fix |
+|---------|--------|-----|
+| Lookups and scans ignored level directories | No flushed key could be read back (0 of 1,000 in the regression test) | Search `ssTables/<level>/`, level 0 first |
+| `MemTable::size()` returned a reference to a temporary | Undefined behaviour; size checks returned garbage and tests crashed in optimised builds | Return by value |
+| Tombstones skipped on read and dropped by compaction | Deleted keys came back | A tombstone ends a lookup; compaction keeps tombstones until the last level |
+| Compaction deleted inputs before writing output; no fsync | A failed or interrupted compaction lost data | Write → fsync → rename → fsync dir → delete inputs |
+| Read order by file mtime | Stale values whenever mtimes disagreed with level order | Order by level, then file id |
+| Bloom filter fixed at 1,024 bits | 100% false-positive rate on a 10,000-key table | Sized per table from key count and target rate |
+| Block writer ignored "block full" | Values silently dropped (18 of 40 kept in a test with 600-byte to 5 KB values) | Start a new block; oversized values get their own block |
+| Compaction only ran from the CLI loop | Level 0 grew by one table per flush | Compact after each flush at 4 tables/level |
+| Config parser failed on the last key | Settings silently replaced by defaults | Per-key parsing with defaults and warnings |
+| Benchmark never checked results | The old throughput figures were measured against reads that could not find flushed data | Every read is verified; old figures removed |
 
 ## Learning Resources
 
@@ -327,16 +334,6 @@ Potential improvements:
 - [LevelDB](https://github.com/google/leveldb) - Google's LSM implementation
 - [RocksDB](https://github.com/facebook/rocksdb) - Facebook's high-performance fork
 - [Apache Cassandra](https://cassandra.apache.org/) - Distributed database using LSM Trees
-
-## Key Achievements
-
-**Technical Highlights:**
-- Implemented core LSM Tree architecture from scratch (MemTable, WAL, SSTables, Compaction)
-- Built 4KB block-based binary format with sparse indexing, similar to LevelDB/RocksDB
-- Achieved ~48K ops/sec read throughput with sub-millisecond p99 latencies
-- Created professional benchmarking suite with YCSB-style workloads
-- Comprehensive test coverage (55 tests) with crash recovery validation
-- Bloom filters reduce unnecessary disk I/O by ~90%
 
 ## License
 

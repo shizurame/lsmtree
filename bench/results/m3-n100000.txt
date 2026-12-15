@@ -1,0 +1,176 @@
+# 2026-12-15T22:16Z  args: -n 100000
+# machine: Apple M3, 8 GB RAM, macOS 27.2.1
+# compiler: /usr/bin/c++ (Apple clang version 21.0.0 (clang-2100.4.1.1)), build type Release
+# git: 297c00d-dirty
+## run 1
+LSM benchmark: 100000 ops/workload, 100-byte values, flush every 100 entries, compaction at 4 tables/level, 5 levels, bloom target 0.01, block SSTables
+RESULT,workload,ops,ops_per_s,p50_us,p99_us,max_us,table_probes,bloom_skips,bloom_fp,check
+
+== A: 50% read / 50% update ==
+  ops: 100000   throughput: 2004 ops/s
+  latency us  p50 321.9  p95 1084.2  p99 1226.4  p99.9 18081.2  max 248092.7
+  reads checked during run: 50269/50269 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 323712, skipped by bloom: 270683 (83.6%), bloom false positives: 2815 (1.03% of tables without the key)
+  fsyncs during run: 1322 file, 828 dir
+  tables at end: L0=0 L1=1 L2=2 L3=3 L4=1
+RESULT,A,100000,2004,321.9,1226.4,248092.7,323712,270683,2815,ok
+
+== B: 95% read / 5% update ==
+  ops: 100000   throughput: 1284 ops/s
+  latency us  p50 842.9  p95 943.0  p99 1067.8  p99.9 1813.8  max 118548.1
+  reads checked during run: 95013/95013 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 525051, skipped by bloom: 425792 (81.1%), bloom false positives: 4341 (1.01% of tables without the key)
+  fsyncs during run: 132 file, 84 dir
+  tables at end: L0=1 L1=1 L2=2 L3=0 L4=1
+RESULT,B,100000,1284,842.9,1067.8,118548.1,525051,425792,4341,ok
+
+== C: 100% insert ==
+  ops: 100000   throughput: 7267 ops/s
+  latency us  p50 21.4  p95 28.2  p99 4068.0  p99.9 21159.4  max 227002.2
+  reads checked during run: 0/0 correct
+  final read-back: 101000/101000 correct (100000 written keys + absent-key probes)
+  SSTable probes during run: 0, skipped by bloom: 0, bloom false positives: 0
+  fsyncs during run: 2660 file, 1662 dir
+  tables at end: L0=0 L1=2 L2=2 L3=3 L4=1
+RESULT,C,100000,7267,21.4,4068.0,227002.2,0,0,0,ok
+
+== D: 95% read latest / 5% insert ==
+  ops: 100000   throughput: 1519 ops/s
+  latency us  p50 812.2  p95 921.8  p99 954.5  p99.9 1204.3  max 117641.0
+  reads checked during run: 94928/94928 correct
+  final read-back: 56072/56072 correct (55072 written keys + absent-key probes)
+  SSTable probes during run: 439112, skipped by bloom: 341056 (77.7%), bloom false positives: 3557 (1.03% of tables without the key)
+  fsyncs during run: 134 file, 85 dir
+  tables at end: L0=2 L1=1 L2=2 L3=0 L4=1
+RESULT,D,100000,1519,812.2,954.5,117641.0,439112,341056,3557,ok
+
+== M: 100% read of absent keys ==
+  ops: 100000   throughput: 1524 ops/s
+  latency us  p50 643.5  p95 714.1  p99 835.2  p99.9 1290.2  max 32068.8
+  reads checked during run: 100000/100000 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 800000, skipped by bloom: 791834 (99.0%), bloom false positives: 8166 (1.02% of tables without the key)
+  fsyncs during run: 0 file, 0 dir
+  tables at end: L0=0 L1=1 L2=3 L3=3 L4=1
+RESULT,M,100000,1524,643.5,835.2,32068.8,800000,791834,8166,ok
+
+All reads correct.
+## run 2
+LSM benchmark: 100000 ops/workload, 100-byte values, flush every 100 entries, compaction at 4 tables/level, 5 levels, bloom target 0.01, block SSTables
+RESULT,workload,ops,ops_per_s,p50_us,p99_us,max_us,table_probes,bloom_skips,bloom_fp,check
+
+== A: 50% read / 50% update ==
+  ops: 100000   throughput: 2003 ops/s
+  latency us  p50 320.2  p95 1085.1  p99 1283.9  p99.9 18072.0  max 219482.7
+  reads checked during run: 50269/50269 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 323712, skipped by bloom: 270683 (83.6%), bloom false positives: 2815 (1.03% of tables without the key)
+  fsyncs during run: 1322 file, 828 dir
+  tables at end: L0=0 L1=1 L2=2 L3=3 L4=1
+RESULT,A,100000,2003,320.2,1283.9,219482.7,323712,270683,2815,ok
+
+== B: 95% read / 5% update ==
+  ops: 100000   throughput: 1214 ops/s
+  latency us  p50 851.0  p95 1008.7  p99 1505.7  p99.9 7412.7  max 419788.4
+  reads checked during run: 95013/95013 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 525051, skipped by bloom: 425792 (81.1%), bloom false positives: 4341 (1.01% of tables without the key)
+  fsyncs during run: 132 file, 84 dir
+  tables at end: L0=1 L1=1 L2=2 L3=0 L4=1
+RESULT,B,100000,1214,851.0,1505.7,419788.4,525051,425792,4341,ok
+
+== C: 100% insert ==
+  ops: 100000   throughput: 7264 ops/s
+  latency us  p50 21.9  p95 28.0  p99 4100.0  p99.9 21693.1  max 245645.1
+  reads checked during run: 0/0 correct
+  final read-back: 101000/101000 correct (100000 written keys + absent-key probes)
+  SSTable probes during run: 0, skipped by bloom: 0, bloom false positives: 0
+  fsyncs during run: 2660 file, 1662 dir
+  tables at end: L0=0 L1=2 L2=2 L3=3 L4=1
+RESULT,C,100000,7264,21.9,4100.0,245645.1,0,0,0,ok
+
+== D: 95% read latest / 5% insert ==
+  ops: 100000   throughput: 1520 ops/s
+  latency us  p50 808.9  p95 918.5  p99 955.8  p99.9 1459.1  max 122553.6
+  reads checked during run: 94928/94928 correct
+  final read-back: 56072/56072 correct (55072 written keys + absent-key probes)
+  SSTable probes during run: 439112, skipped by bloom: 341056 (77.7%), bloom false positives: 3557 (1.03% of tables without the key)
+  fsyncs during run: 134 file, 85 dir
+  tables at end: L0=2 L1=1 L2=2 L3=0 L4=1
+RESULT,D,100000,1520,808.9,955.8,122553.6,439112,341056,3557,ok
+
+== M: 100% read of absent keys ==
+  ops: 100000   throughput: 1522 ops/s
+  latency us  p50 643.3  p95 715.6  p99 906.1  p99.9 1325.0  max 32260.7
+  reads checked during run: 100000/100000 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 800000, skipped by bloom: 791834 (99.0%), bloom false positives: 8166 (1.02% of tables without the key)
+  fsyncs during run: 0 file, 0 dir
+  tables at end: L0=0 L1=1 L2=3 L3=3 L4=1
+RESULT,M,100000,1522,643.3,906.1,32260.7,800000,791834,8166,ok
+
+All reads correct.
+## run 3
+LSM benchmark: 100000 ops/workload, 100-byte values, flush every 100 entries, compaction at 4 tables/level, 5 levels, bloom target 0.01, block SSTables
+RESULT,workload,ops,ops_per_s,p50_us,p99_us,max_us,table_probes,bloom_skips,bloom_fp,check
+
+== A: 50% read / 50% update ==
+  ops: 100000   throughput: 2042 ops/s
+  latency us  p50 319.0  p95 1064.6  p99 1164.4  p99.9 17552.5  max 140007.5
+  reads checked during run: 50269/50269 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 323712, skipped by bloom: 270683 (83.6%), bloom false positives: 2815 (1.03% of tables without the key)
+  fsyncs during run: 1322 file, 828 dir
+  tables at end: L0=0 L1=1 L2=2 L3=3 L4=1
+RESULT,A,100000,2042,319.0,1164.4,140007.5,323712,270683,2815,ok
+
+== B: 95% read / 5% update ==
+  ops: 100000   throughput: 1280 ops/s
+  latency us  p50 844.3  p95 947.4  p99 1135.4  p99.9 2157.7  max 243348.9
+  reads checked during run: 95013/95013 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 525051, skipped by bloom: 425792 (81.1%), bloom false positives: 4341 (1.01% of tables without the key)
+  fsyncs during run: 132 file, 84 dir
+  tables at end: L0=1 L1=1 L2=2 L3=0 L4=1
+RESULT,B,100000,1280,844.3,1135.4,243348.9,525051,425792,4341,ok
+
+== C: 100% insert ==
+  ops: 100000   throughput: 7126 ops/s
+  latency us  p50 21.7  p95 28.5  p99 3925.9  p99.9 21654.5  max 162283.2
+  reads checked during run: 0/0 correct
+  final read-back: 101000/101000 correct (100000 written keys + absent-key probes)
+  SSTable probes during run: 0, skipped by bloom: 0, bloom false positives: 0
+  fsyncs during run: 2660 file, 1662 dir
+  tables at end: L0=0 L1=2 L2=2 L3=3 L4=1
+RESULT,C,100000,7126,21.7,3925.9,162283.2,0,0,0,ok
+
+== D: 95% read latest / 5% insert ==
+  ops: 100000   throughput: 1523 ops/s
+  latency us  p50 807.8  p95 917.9  p99 954.4  p99.9 1193.2  max 119542.3
+  reads checked during run: 94928/94928 correct
+  final read-back: 56072/56072 correct (55072 written keys + absent-key probes)
+  SSTable probes during run: 439112, skipped by bloom: 341056 (77.7%), bloom false positives: 3557 (1.03% of tables without the key)
+  fsyncs during run: 134 file, 85 dir
+  tables at end: L0=2 L1=1 L2=2 L3=0 L4=1
+RESULT,D,100000,1523,807.8,954.4,119542.3,439112,341056,3557,ok
+
+== M: 100% read of absent keys ==
+  ops: 100000   throughput: 1531 ops/s
+  latency us  p50 643.2  p95 710.2  p99 800.7  p99.9 1111.1  max 40336.5
+  reads checked during run: 100000/100000 correct
+  final read-back: 51000/51000 correct (50000 written keys + absent-key probes)
+  SSTable probes during run: 800000, skipped by bloom: 791834 (99.0%), bloom false positives: 8166 (1.02% of tables without the key)
+  fsyncs during run: 0 file, 0 dir
+  tables at end: L0=0 L1=1 L2=3 L3=3 L4=1
+RESULT,M,100000,1531,643.2,800.7,40336.5,800000,791834,8166,ok
+
+All reads correct.
+
+## medians over 3 runs (workload, ops/s, p50_us, p99_us, max_us) and bloom totals (probes, skips, false positives)
+MEDIAN,A,2004,320.2,1226.4,219482.7,probes=971136,skips=812049,fp=8445,check=ok
+MEDIAN,B,1280,844.3,1135.4,243348.9,probes=1575153,skips=1277376,fp=13023,check=ok
+MEDIAN,C,7264,21.7,4068.0,227002.2,probes=0,skips=0,fp=0,check=ok
+MEDIAN,D,1520,808.9,954.5,119542.3,probes=1317336,skips=1023168,fp=10671,check=ok
+MEDIAN,M,1524,643.3,835.2,32260.7,probes=2400000,skips=2375502,fp=24498,check=ok

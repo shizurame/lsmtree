@@ -4,60 +4,19 @@ This directory contains unit and integration tests for the LSM Tree storage engi
 
 ## Test Coverage
 
-### Unit Tests
+| File | Tests | What it covers |
+|------|------:|----------------|
+| `memtable_test.cpp` | 10 | put/get/update, tombstones, size, clear, ordering; `size()` returns by value |
+| `bloom_filter_test.cpp` | 11 | add/contains, packed serialisation round-trip, malformed input, sizing from key count, measured false-positive rate at 1% and 0.1% |
+| `wal_test.cpp` | 8 | logging puts/deletes, replay, missing/malformed files, values with spaces |
+| `block_test.cpp` | 8 | block serialisation, size limits, oversized single entries, empty blocks |
+| `integration_test.cpp` | 10 | engine put/get/delete, auto and manual flush, recovery from the WAL |
+| `range_query_test.cpp` | 11 | MemTable and engine range scans, newest-value precedence, deleted keys |
+| `config_test.cpp` | 8 | JSON loading, defaults, whitespace/comments, invalid and legacy keys |
+| `storage_test.cpp` | 34 | 17 cases, each run against the block and plain table formats: read-back after flush, restart and compaction; read order by level and file id (not mtime); deletes across levels, within a level and in the MemTable; tombstone garbage collection; failed compaction loses no data; stale temp files; fsync on flush; values larger than a block; bloom false-positive rate on a 10,000-key table; bounded table count under sustained writes |
 
-1. **memtable_test.cpp** - MemTable component tests (10 tests)
-   - Basic put/get operations
-   - Update existing keys
-   - Tombstone handling
-   - Size tracking
-   - Clear functionality
-   - Key ordering (sorted behavior)
-
-2. **bloom_filter_test.cpp** - Bloom Filter tests (9 tests)
-   - Add and contains operations
-   - Serialization/deserialization
-   - False positive behavior
-   - Empty filter behavior
-   - Custom size configuration
-
-3. **wal_test.cpp** - Write-Ahead Log tests (8 tests)
-   - Log put operations
-   - Log delete operations
-   - Replay functionality
-   - Crash recovery simulation
-   - Handling of malformed/missing files
-   - Values with spaces (edge case)
-
-4. **block_test.cpp** - Block-based storage tests (8 tests)
-   - Block serialization/deserialization
-   - Entry management and size limits
-   - Binary format correctness
-   - Empty block handling
-
-### Integration Tests
-
-5. **integration_test.cpp** - End-to-end LSM Engine tests (10 tests)
-   - Basic put/get/delete operations
-   - Auto-flush on threshold
-   - Manual flush
-   - Crash recovery scenarios
-   - Multi-level compaction
-
-6. **range_query_test.cpp** - Range scan tests (11 tests)
-   - MemTable range queries
-   - SSTable range queries
-   - Multi-level merging
-   - Tombstone filtering
-   - Newest value precedence
-
-7. **config_test.cpp** - Configuration tests (7 tests)
-   - JSON parsing
-   - Default values
-   - Invalid configurations
-   - Feature flags
-
-**Total: 63 tests covering all major components**
+**Total: 100 tests.** CI runs them with GCC and Clang on Linux, Apple Clang on macOS, and under
+AddressSanitizer + UndefinedBehaviorSanitizer (`.github/workflows/ci.yml`).
 
 ## Running Tests
 
@@ -65,12 +24,11 @@ This directory contains unit and integration tests for the LSM Tree storage engi
 
 ```bash
 # From project root
-mkdir build && cd build
-cmake ..
-make
+cmake -S . -B build          # Release by default
+cmake --build build -j
 
 # Run all tests
-ctest
+ctest --test-dir build --output-on-failure
 
 # Or run with verbose output
 ctest --verbose
@@ -81,8 +39,8 @@ ctest --verbose
 ```bash
 # From build directory
 ./memtable_test
-./bloom_filter_test
-./wal_test
+./storage_test
+./storage_test --gtest_filter='*Delete*'
 ./integration_test
 ```
 
@@ -139,44 +97,10 @@ TEST_F(ComponentTest, BasicFunctionality) {
 4. **Naming**: Use descriptive test names (TestSuite.WhatIsBeingTested)
 5. **Coverage**: Test both happy paths and edge cases
 
-## Test Results
-
-All tests pass successfully:
-```
-[==========] 63 tests from 7 test suites
-[  PASSED  ] 63 tests
-```
-
 ## Benchmarking
 
-In addition to unit tests, the project includes a comprehensive benchmarking suite:
-
-```bash
-# Run all YCSB-style workloads
-./lsm_benchmark
-
-# Run specific workload
-./lsm_benchmark -w B -n 10000
-
-# Custom configuration
-./lsm_benchmark -w A -n 50000 -v 200
-```
-
-**Workload Types:**
-- **A**: Read-Heavy (50% read, 50% update) - Session stores
-- **B**: Read-Mostly (95% read, 5% update) - Caching workload
-- **C**: Write-Heavy (100% insert) - Logging/streaming
-- **D**: Read-Latest (95% read recent, 5% insert) - Social feeds
-
-## Completed Test Coverage
-
-- [x] SSTable read/write tests
-- [x] Compaction logic tests
-- [x] Block-based format tests
-- [x] Performance/benchmark tests (YCSB suite)
-- [x] Corruption/error handling tests
-- [x] Range query tests
-- [x] Crash recovery tests
+The benchmark checks every read it performs against what was written and exits non-zero on
+any wrong answer. See the main [README](../README.md#performance) for workloads and results.
 
 ## Code Coverage
 
