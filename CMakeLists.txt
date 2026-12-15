@@ -72,3 +72,8 @@ target_include_directories(lsm_benchmark PRIVATE src)
 add_executable(block_test tests/block_test.cpp src/engine/block.cpp)
 target_link_libraries(block_test GTest::gtest_main)
 gtest_discover_tests(block_test)
+
+# End-to-end storage correctness tests (flush, read order, tombstones, compaction)
+add_executable(storage_test tests/storage_test.cpp ${ENGINE_SRC})
+target_link_libraries(storage_test GTest::gtest_main)
+gtest_discover_tests(storage_test)

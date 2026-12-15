@@ -1,6 +1,7 @@
 #include "block_sstable.h"
 #include "block.h"
 #include "memtable.h"
+#include "table_files.h"
 #include "../utils/bloom_filter.h"
 #include <fstream>
 #include <filesystem>
@@ -9,22 +10,7 @@
 #include <algorithm>
 
 int BlockSSTable::getNextSSTableID(const std::string& directory) {
-    int maxID = 0;
-    if (!std::filesystem::exists(directory)) {
-        return 1;
-    }
-
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.path().extension() == ".blk") {  // .blk for block-based
-            std::string fileName = entry.path().filename().string();
-            if (const size_t underscore = fileName.find('_'), dot = fileName.find('.');
-                underscore != std::string::npos && dot != std::string::npos) {
-                int id = std::stoi(fileName.substr(underscore + 1, dot - underscore - 1));
-                maxID = std::max(maxID, id);
-            }
-        }
-    }
-    return maxID + 1;
+    return tablefs::nextTableId(directory, ".blk");
 }
 
 std::string BlockSSTable::writeToFile(
@@ -267,26 +253,12 @@ std::string BlockSSTable::findInBlockSSTable(
     const std::string& directory,
     const std::string& key
 ) {
-    std::vector<std::filesystem::directory_entry> files;
-
-    if (!std::filesystem::exists(directory)) {
-        return "";
-    }
-
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.path().extension() == ".blk") {
-            files.push_back(entry);
-        }
-    }
-
-    // Sort by modification time (newest first)
-    std::ranges::sort(files, [](const auto& a, const auto& b) {
-        return std::filesystem::last_write_time(a) > std::filesystem::last_write_time(b);
-    });
+    // Search order: level 0 first, then deeper levels; newest (highest id) first within a level.
+    const auto files = tablefs::listAllNewestFirst(directory, ".blk");
 
     for (const auto& file : files) {
         // Check bloom filter first
-        std::string bloomPath = file.path().string() + ".bloom";
+        std::string bloomPath = file.path.string() + ".bloom";
         BloomFilter bloom;
 
         if (std::ifstream bloomIn(bloomPath); bloomIn.is_open()) {
@@ -299,7 +271,7 @@ std::string BlockSSTable::findInBlockSSTable(
             }
         }
 
-        std::string value = readFromFile(file.path().string(), key);
+        std::string value = readFromFile(file.path.string(), key);
         if (!value.empty()) {
             return value;
         }
@@ -315,29 +287,16 @@ std::vector<std::pair<std::string, std::string>> BlockSSTable::scanSSTable(
 ) {
     std::map<std::string, std::string> results;
 
-    if (!std::filesystem::exists(directory)) {
-        return {};
-    }
-
-    std::vector<std::filesystem::directory_entry> files;
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.path().extension() == ".blk") {
-            files.push_back(entry);
-        }
-    }
-
-    // Sort by modification time (newest first for correct value precedence)
-    std::ranges::sort(files, [](const auto& a, const auto& b) {
-        return std::filesystem::last_write_time(a) > std::filesystem::last_write_time(b);
-    });
+    // Newest tables first, so the first value seen for a key is the current one.
+    const auto files = tablefs::listAllNewestFirst(directory, ".blk");
 
     for (const auto& file : files) {
-        Footer footer = readFooter(file.path().string());
+        Footer footer = readFooter(file.path.string());
         if (footer.magicNumber != Footer::MAGIC) continue;
 
-        std::vector<BlockIndex> index = readIndex(file.path().string(), footer);
+        std::vector<BlockIndex> index = readIndex(file.path.string(), footer);
 
-        std::ifstream infile(file.path(), std::ios::binary);
+        std::ifstream infile(file.path, std::ios::binary);
         if (!infile.is_open()) continue;
 
         for (const auto& blockIdx : index) {
@@ -379,7 +338,6 @@ void BlockSSTable::compactSSTables(
     const std::string& directory,
     const int& level
 ) {
-    std::vector<std::filesystem::directory_entry> files;
     std::map<std::string, std::string> latestData;
 
     std::string levelDir = directory + "/" + std::to_string(level);
@@ -387,25 +345,17 @@ void BlockSSTable::compactSSTables(
         return;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(levelDir)) {
-        if (entry.path().extension() == ".blk") {
-            files.push_back(entry);
-        }
-    }
-
-    // Sort by modification time (newest first to keep latest values)
-    std::ranges::sort(files, [](const auto& a, const auto& b) {
-        return std::filesystem::last_write_time(a) > std::filesystem::last_write_time(b);
-    });
+    // Newest first (highest id), so the first value seen for a key is the current one.
+    const auto files = tablefs::listLevel(directory, level, ".blk");
 
     // Read all blocks from all files
     for (const auto& file : files) {
-        Footer footer = readFooter(file.path().string());
+        Footer footer = readFooter(file.path.string());
         if (footer.magicNumber != Footer::MAGIC) continue;
 
-        std::vector<BlockIndex> index = readIndex(file.path().string(), footer);
+        std::vector<BlockIndex> index = readIndex(file.path.string(), footer);
 
-        std::ifstream infile(file.path(), std::ios::binary);
+        std::ifstream infile(file.path, std::ios::binary);
         if (!infile.is_open()) continue;
 
         for (const auto& blockIdx : index) {
@@ -430,8 +380,8 @@ void BlockSSTable::compactSSTables(
 
     // Delete old files
     for (const auto& file : files) {
-        std::filesystem::remove(file.path());
-        std::filesystem::remove(file.path().string() + ".bloom");
+        std::filesystem::remove(file.path);
+        std::filesystem::remove(file.path.string() + ".bloom");
     }
 
     // Write compacted data to next level

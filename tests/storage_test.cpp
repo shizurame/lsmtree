@@ -1,0 +1,167 @@
+// End-to-end correctness tests for the on-disk path: flush, read-back, read order,
+// tombstones and compaction. Every test runs against both SSTable formats
+// (block-based ".blk" and plain-text ".dat").
+#include <gtest/gtest.h>
+#include <chrono>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+#include "engine/lsm_engine.h"
+
+namespace fs = std::filesystem;
+
+class StorageTest : public ::testing::TestWithParam<bool> {
+protected:
+    std::string dir;
+
+    void SetUp() override {
+        dir = (fs::temp_directory_path() /
+               ("lsm_storage_test_" + std::string(GetParam() ? "blk" : "dat"))).string();
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+    }
+
+    void TearDown() override {
+        std::error_code ec;
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::add, ec);
+        fs::remove_all(dir, ec);
+    }
+
+    bool blockFormat() const { return GetParam(); }
+    std::string ext() const { return blockFormat() ? ".blk" : ".dat"; }
+
+    static std::string key(int i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "key%06d", i);
+        return buf;
+    }
+
+    // All table files under ssTables/, any level.
+    std::vector<fs::path> tableFiles() const {
+        std::vector<fs::path> out;
+        fs::path root = fs::path(dir) / "ssTables";
+        if (!fs::exists(root)) return out;
+        for (const auto& e : fs::recursive_directory_iterator(root)) {
+            if (e.is_regular_file() && e.path().extension() == ext()) out.push_back(e.path());
+        }
+        return out;
+    }
+
+    std::vector<fs::path> tableFilesInLevel(int level) const {
+        std::vector<fs::path> out;
+        fs::path p = fs::path(dir) / "ssTables" / std::to_string(level);
+        if (!fs::exists(p)) return out;
+        for (const auto& e : fs::directory_iterator(p)) {
+            if (e.path().extension() == ext()) out.push_back(e.path());
+        }
+        return out;
+    }
+
+    static void setMtimeInFuture(const fs::path& p) {
+        fs::last_write_time(p, fs::file_time_type::clock::now() + std::chrono::hours(1));
+    }
+};
+
+INSTANTIATE_TEST_SUITE_P(Formats, StorageTest, ::testing::Values(true, false),
+                         [](const auto& info) { return info.param ? "Block" : "Plain"; });
+
+// ---------------------------------------------------------------------------
+// Bug 1: flushed data could not be read back (lookups ignored level directories).
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, EveryKeyReadableAfterFlush) {
+    LSMEngine engine(dir, 100, 5, blockFormat());
+    for (int i = 0; i < 1000; ++i) engine.put(key(i), "value" + std::to_string(i));
+    ASSERT_FALSE(tableFiles().empty()) << "expected flushes to have produced SSTables";
+
+    int correct = 0;
+    for (int i = 0; i < 1000; ++i) {
+        if (engine.get(key(i)) == "value" + std::to_string(i)) ++correct;
+    }
+    EXPECT_EQ(correct, 1000);
+}
+
+TEST_P(StorageTest, EveryKeyReadableAfterRestart) {
+    {
+        LSMEngine engine(dir, 100, 5, blockFormat());
+        for (int i = 0; i < 1050; ++i) engine.put(key(i), "v" + std::to_string(i));
+    }
+    LSMEngine engine(dir, 100, 5, blockFormat());
+    int correct = 0;
+    for (int i = 0; i < 1050; ++i) {
+        if (engine.get(key(i)) == "v" + std::to_string(i)) ++correct;
+    }
+    EXPECT_EQ(correct, 1050);
+}
+
+TEST_P(StorageTest, ScanSeesFlushedData) {
+    LSMEngine engine(dir, 50, 5, blockFormat());
+    for (int i = 0; i < 500; ++i) engine.put(key(i), "v" + std::to_string(i));
+    auto results = engine.scan(key(0), key(499));
+    ASSERT_EQ(results.size(), 500u);
+    for (int i = 0; i < 500; ++i) {
+        EXPECT_EQ(results[i].first, key(i));
+        EXPECT_EQ(results[i].second, "v" + std::to_string(i));
+    }
+}
+
+TEST_P(StorageTest, EveryKeyReadableAfterCompaction) {
+    LSMEngine engine(dir, 10, 3, blockFormat());
+    for (int i = 0; i < 100; ++i) engine.put(key(i), "v" + std::to_string(i));
+    engine.manualCompact();
+    EXPECT_TRUE(tableFilesInLevel(0).empty()) << "manual compaction should empty level 0";
+
+    int correct = 0;
+    for (int i = 0; i < 100; ++i) {
+        if (engine.get(key(i)) == "v" + std::to_string(i)) ++correct;
+    }
+    EXPECT_EQ(correct, 100);
+}
+
+// ---------------------------------------------------------------------------
+// Bug 5: read order was by file mtime instead of level, then file id.
+// mtimes are not a reliable recency signal (copies, restores, clock changes,
+// and a compaction output is newer on disk than the data it holds).
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, NewerFileInSameLevelWinsRegardlessOfMtime) {
+    LSMEngine engine(dir, 1000, 3, blockFormat());
+    engine.put("k", "old");
+    engine.flush();
+    auto first = tableFilesInLevel(0);
+    ASSERT_EQ(first.size(), 1u);
+    engine.put("k", "new");
+    engine.flush();
+    ASSERT_EQ(tableFilesInLevel(0).size(), 2u);
+
+    setMtimeInFuture(first[0]);  // older table now has the newer mtime
+
+    EXPECT_EQ(engine.get("k"), "new");
+    auto results = engine.scan("k", "k");
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].second, "new");
+}
+
+TEST_P(StorageTest, LowerLevelWinsOverDeeperLevelRegardlessOfMtime) {
+    LSMEngine engine(dir, 2, 3, blockFormat());
+    engine.put("k", "old");
+    engine.put("p1", "x");  // flush
+    engine.put("p2", "x");
+    engine.put("p3", "x");  // flush
+    engine.manualCompact(); // "k"="old" now lives below level 0
+    ASSERT_TRUE(tableFilesInLevel(0).empty());
+
+    engine.put("k", "new");
+    engine.put("p4", "x");  // flush: level 0 holds "k"="new"
+    ASSERT_EQ(tableFilesInLevel(0).size(), 1u);
+
+    for (const auto& p : tableFiles()) {
+        if (p.parent_path().filename() != "0") setMtimeInFuture(p);
+    }
+
+    EXPECT_EQ(engine.get("k"), "new");
+    auto results = engine.scan("k", "k");
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_EQ(results[0].second, "new");
+}

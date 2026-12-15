@@ -1,5 +1,6 @@
 #include "sstable.h"
 #include "memtable.h"
+#include "table_files.h"
 #include "../utils/bloom_filter.h"
 #include <fstream>
 #include <sstream>
@@ -37,17 +38,7 @@ std::string SSTable::writeToFile(const std::map<std::string, std::string>& data,
 }
 
 int SSTable::getNextSSTableID(const std::string& directory) {
-    int maxID = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.path().extension() == ".dat") {
-            std::string fileName = entry.path().filename().string();
-            if (const size_t underscore = fileName.find('_'), dot = fileName.find('.'); underscore != std::string::npos && dot != std::string::npos) {
-                int id = std::stoi(fileName.substr(underscore + 1, dot - underscore - 1));
-                maxID = std::max(maxID, id);
-            }
-        }
-    }
-    return maxID + 1;
+    return tablefs::nextTableId(directory, ".dat");
 }
 
 
@@ -72,24 +63,11 @@ std::string SSTable::readFromFile(const std::string& filename, const std::string
 }
 
 std::string SSTable::findInSSTable(const std::string& directory, const std::string& key){
-    std::vector<std::filesystem::directory_entry> files;
-
-    if (!std::filesystem::exists(directory)) {
-        return "";
-    }
-
-    for(const auto& entry : std::filesystem::directory_iterator(directory)){
-        if(entry.path().extension() == ".dat"){
-            files.push_back(entry);
-        }
-    }
-
-    std::ranges::sort(files, [](const std::filesystem::directory_entry& a, const std::filesystem::directory_entry& b){
-        return std::filesystem::last_write_time(a) > std::filesystem::last_write_time(b);
-    });
+    // Search order: level 0 first, then deeper levels; newest (highest id) first within a level.
+    const auto files = tablefs::listAllNewestFirst(directory, ".dat");
 
     for(const auto& file : files){
-        std::string bloomPath = file.path().string() + ".bloom";
+        std::string bloomPath = file.path.string() + ".bloom";
         BloomFilter bloom;
 
         if(std::ifstream bloomIn(bloomPath); bloomIn.is_open()){
@@ -101,7 +79,7 @@ std::string SSTable::findInSSTable(const std::string& directory, const std::stri
         }
 
         if(bloom.mightContain(key)){
-            if(const std::string value = readFromFile(file.path().string(), key); !value.empty()){
+            if(const std::string value = readFromFile(file.path.string(), key); !value.empty()){
                 return value;
             }
         }
@@ -113,26 +91,12 @@ std::string SSTable::findInSSTable(const std::string& directory, const std::stri
 std::vector<std::pair<std::string, std::string>> SSTable::scanSSTable(const std::string& directory, const std::string& startKey, const std::string& endKey) {
     std::map<std::string, std::string> results;  // Use map to handle duplicates (newest wins)
 
-    if (!std::filesystem::exists(directory)) {
-        return {};
-    }
-
-    std::vector<std::filesystem::directory_entry> files;
-
-    for(const auto& entry : std::filesystem::directory_iterator(directory)){
-        if(entry.path().extension() == ".dat"){
-            files.push_back(entry);
-        }
-    }
-
-    // Sort by modification time (newest first)
-    std::ranges::sort(files, [](const std::filesystem::directory_entry& a, const std::filesystem::directory_entry& b){
-        return std::filesystem::last_write_time(a) > std::filesystem::last_write_time(b);
-    });
+    // Newest tables first, so the first value seen for a key is the current one.
+    const auto files = tablefs::listAllNewestFirst(directory, ".dat");
 
     // Scan through all SSTables
     for(const auto& file : files){
-        std::ifstream infile(file.path());
+        std::ifstream infile(file.path);
         if (!infile.is_open()) continue;
 
         std::string line;
@@ -161,7 +125,6 @@ std::vector<std::pair<std::string, std::string>> SSTable::scanSSTable(const std:
 }
 
 void SSTable::compactSSTables(const std::string& directory, const int& level){
-    std::vector<std::filesystem::directory_entry> files;
     std::map<std::string, std::string> latestData;
 
     std::string levelDir = directory + "/" + std::to_string(level);
@@ -170,19 +133,11 @@ void SSTable::compactSSTables(const std::string& directory, const int& level){
         return;
     }
 
-    for(const auto& entry : std::filesystem::directory_iterator(levelDir)){
-        if(entry.path().extension() == ".dat"){
-            files.push_back(entry);
-        }
-    }
-
-    // Sort by modification time (NEWEST first) to keep latest values
-    std::sort(files.begin(),files.end(),[](const std::filesystem::directory_entry& a, const std::filesystem::directory_entry& b){
-        return std::filesystem::last_write_time(a) > std::filesystem::last_write_time(b);
-    });
+    // Newest first (highest id), so the first value seen for a key is the current one.
+    const auto files = tablefs::listLevel(directory, level, ".dat");
 
     for(const auto& file : files){
-        std::ifstream infile(file.path());
+        std::ifstream infile(file.path);
         std::string line;
 
         while(std::getline(infile,line)){
@@ -199,8 +154,8 @@ void SSTable::compactSSTables(const std::string& directory, const int& level){
     }
     
     for(const auto& file:files){
-        std::filesystem::remove(file.path());
-        std::filesystem::remove(file.path().string() + ".bloom");
+        std::filesystem::remove(file.path);
+        std::filesystem::remove(file.path.string() + ".bloom");
     }
 
     writeToFile(latestData, directory, level+1);
