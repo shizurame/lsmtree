@@ -11,6 +11,7 @@
 #include "engine/lsm_engine.h"
 #include "utils/bloom_filter.h"
 #include <iterator>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -252,6 +253,7 @@ TEST_P(StorageTest, TombstonesAreDroppedWhenCompactedIntoLastLevel) {
 // ---------------------------------------------------------------------------
 
 TEST_P(StorageTest, FailedCompactionLosesNoData) {
+    if (::geteuid() == 0) GTEST_SKIP() << "root ignores directory permissions";
     LSMEngine engine(dir, 2, 3, blockFormat());
     for (int i = 0; i < 4; ++i) engine.put(key(i), "v" + std::to_string(i));  // 2 flushes
     ASSERT_EQ(tableFilesInLevel(0).size(), 2u);

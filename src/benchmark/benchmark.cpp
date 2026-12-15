@@ -1,385 +1,300 @@
+// YCSB-style benchmark for the LSM engine, with a built-in read-correctness check.
+//
+// Every get() issued during a workload is compared against an in-memory model of
+// what was written, and after each workload every key written is read back (and
+// a sample of never-written keys must read as absent). Any mismatch fails the run
+// with a non-zero exit code, so a throughput number is only printed for an engine
+// that returned the right answers.
+//
+// Timing: single thread. Each operation is timed individually around the engine
+// call only; throughput = operations / total time inside engine calls, so the
+// benchmark's own key generation and verification are excluded.
 #include "../engine/lsm_engine.h"
-#include <iostream>
-#include <vector>
-#include <string>
-#include <chrono>
-#include <random>
+#include "../engine/table_files.h"
 #include <algorithm>
-#include <iomanip>
+#include <chrono>
 #include <filesystem>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <random>
 #include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
-// Benchmark configuration
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
 struct BenchmarkConfig {
     int numOperations = 10000;
     int valueSize = 100;  // bytes
     int flushThreshold = 100;
     int maxLevels = 5;
-    std::string workload = "all";  // all, A, B, C, D
+    int compactionTrigger = 4;
+    double bloomFpr = 0.01;
+    bool blockFormat = true;
+    std::string workload = "all";  // all, A, B, C, D, M
+    std::string baseDir = (fs::temp_directory_path() / "lsm_bench").string();
 };
 
-// Metrics collection
-struct BenchmarkMetrics {
-    std::vector<double> latencies_us;  // microseconds
-    std::chrono::high_resolution_clock::time_point startTime;
-    std::chrono::high_resolution_clock::time_point endTime;
-    int totalOps = 0;
+struct Metrics {
+    std::vector<double> latencies_us;
+    double engineSeconds = 0;
 
-    void recordLatency(double latency_us) {
-        latencies_us.push_back(latency_us);
+    void record(Clock::duration d) {
+        const double us = std::chrono::duration<double, std::micro>(d).count();
+        latencies_us.push_back(us);
+        engineSeconds += us / 1e6;
     }
-
-    void start() {
-        startTime = std::chrono::high_resolution_clock::now();
+    double throughput() const { return engineSeconds > 0 ? latencies_us.size() / engineSeconds : 0; }
+    double percentile(double p) const {
+        if (latencies_us.empty()) return 0;
+        std::vector<double> s = latencies_us;
+        std::sort(s.begin(), s.end());
+        size_t i = static_cast<size_t>(s.size() * p / 100.0);
+        return s[std::min(i, s.size() - 1)];
     }
-
-    void end() {
-        endTime = std::chrono::high_resolution_clock::now();
-        totalOps = latencies_us.size();
-    }
-
-    double getDurationSeconds() const {
-        return std::chrono::duration<double>(endTime - startTime).count();
-    }
-
-    double getThroughput() const {
-        double duration = getDurationSeconds();
-        return duration > 0 ? totalOps / duration : 0;
-    }
-
-    double getPercentile(double percentile) const {
-        if (latencies_us.empty()) return 0.0;
-
-        std::vector<double> sorted = latencies_us;
-        std::sort(sorted.begin(), sorted.end());
-
-        size_t index = static_cast<size_t>(sorted.size() * percentile / 100.0);
-        if (index >= sorted.size()) index = sorted.size() - 1;
-
-        return sorted[index];
-    }
-
-    double getMin() const {
-        return latencies_us.empty() ? 0.0 : *std::min_element(latencies_us.begin(), latencies_us.end());
-    }
-
-    double getMax() const {
-        return latencies_us.empty() ? 0.0 : *std::max_element(latencies_us.begin(), latencies_us.end());
+    double max() const {
+        return latencies_us.empty() ? 0 : *std::max_element(latencies_us.begin(), latencies_us.end());
     }
 };
 
-// Utility functions
-std::string generateKey(int id) {
+// Tracks what the engine should return and counts disagreements.
+struct Model {
+    std::unordered_map<std::string, std::string> expected;
+    long checkedReads = 0;
+    long wrongReads = 0;
+
+    void check(const std::string& key, const std::string& actual) {
+        static const std::string absent;
+        ++checkedReads;
+        auto it = expected.find(key);
+        const std::string& want = it == expected.end() ? absent : it->second;
+        if (actual != want) {
+            if (wrongReads < 5) {
+                std::cerr << "  WRONG READ key=" << key << " got " << actual.size()
+                          << " bytes, expected " << want.size() << " bytes\n";
+            }
+            ++wrongReads;
+        }
+    }
+};
+
+std::string makeKey(int id) {
     std::ostringstream oss;
-    oss << "user" << std::setfill('0') << std::setw(7) << id;
+    oss << "user" << std::setfill('0') << std::setw(9) << id;
     return oss.str();
 }
 
-std::string generateValue(int size, std::mt19937& gen) {
+std::string makeValue(int size, std::mt19937& gen) {
     static const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     std::uniform_int_distribution<> dist(0, sizeof(charset) - 2);
-
-    std::string value;
-    value.reserve(size);
-    for (int i = 0; i < size; ++i) {
-        value += charset[dist(gen)];
-    }
+    std::string value(size, ' ');
+    for (auto& c : value) c = charset[dist(gen)];
     return value;
 }
 
-void printBenchmarkHeader(const std::string& workloadName, const std::string& description) {
-    std::cout << "\n";
-    std::cout << "======================================\n";
-    std::cout << "Benchmark: " << workloadName << "\n";
-    std::cout << description << "\n";
-    std::cout << "======================================\n";
-}
-
-void printMetrics(const BenchmarkMetrics& metrics) {
-    std::cout << "\n";
-    std::cout << "Operations: " << metrics.totalOps << "\n";
-    std::cout << "Duration: " << std::fixed << std::setprecision(2) << metrics.getDurationSeconds() << "s\n";
-    std::cout << "Throughput: " << std::fixed << std::setprecision(0) << metrics.getThroughput() << " ops/sec\n";
-
-    std::cout << "\nLatency Distribution:\n";
-    std::cout << "  p50:  " << std::fixed << std::setprecision(3) << metrics.getPercentile(50) / 1000.0 << " ms\n";
-    std::cout << "  p95:  " << std::fixed << std::setprecision(3) << metrics.getPercentile(95) / 1000.0 << " ms\n";
-    std::cout << "  p99:  " << std::fixed << std::setprecision(3) << metrics.getPercentile(99) / 1000.0 << " ms\n";
-    std::cout << "  p999: " << std::fixed << std::setprecision(3) << metrics.getPercentile(99.9) / 1000.0 << " ms\n";
-    std::cout << "  min:  " << std::fixed << std::setprecision(3) << metrics.getMin() / 1000.0 << " ms\n";
-    std::cout << "  max:  " << std::fixed << std::setprecision(3) << metrics.getMax() / 1000.0 << " ms\n";
-}
-
-// Workload A: Read-Heavy (50% read, 50% update)
-void runWorkloadA(const BenchmarkConfig& config) {
-    printBenchmarkHeader("Workload A", "Read-Heavy (50% read, 50% update)");
-
-    std::string benchDir = "/tmp/lsm_bench_a";
-    if (std::filesystem::exists(benchDir)) {
-        std::filesystem::remove_all(benchDir);
+class Run {
+public:
+    Run(const BenchmarkConfig& cfg, const std::string& name)
+        : cfg(cfg), dir((fs::path(cfg.baseDir) / name).string()) {
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        engine = std::make_unique<LSMEngine>(dir, cfg.flushThreshold, cfg.maxLevels, cfg.blockFormat,
+                                             cfg.bloomFpr, cfg.compactionTrigger);
     }
-    std::filesystem::create_directories(benchDir);
-
-    LSMEngine engine(benchDir, config.flushThreshold, config.maxLevels);
-    BenchmarkMetrics metrics;
-    std::mt19937 gen(42);  // Fixed seed for reproducibility
-    std::uniform_int_distribution<> opDist(0, 1);  // 0 = read, 1 = update
-
-    // Pre-populate with initial data
-    std::cout << "Pre-populating with " << config.numOperations / 2 << " keys...\n";
-    for (int i = 0; i < config.numOperations / 2; ++i) {
-        std::string key = generateKey(i);
-        std::string value = generateValue(config.valueSize, gen);
-        engine.put(key, value);
+    ~Run() {
+        engine.reset();
+        fs::remove_all(dir);
     }
 
-    std::cout << "Running benchmark...\n";
-    metrics.start();
+    void load(int n, std::mt19937& gen) {
+        for (int i = 0; i < n; ++i) put(makeKey(i), makeValue(cfg.valueSize, gen), /*timed=*/false);
+    }
 
-    std::uniform_int_distribution<> keyDist(0, config.numOperations / 2 - 1);
+    void put(const std::string& key, std::string value, bool timed = true) {
+        const auto t0 = Clock::now();
+        engine->put(key, value);
+        const auto t1 = Clock::now();
+        if (timed) metrics.record(t1 - t0);
+        model.expected[key] = std::move(value);
+    }
 
-    for (int i = 0; i < config.numOperations; ++i) {
-        auto opStart = std::chrono::high_resolution_clock::now();
+    void get(const std::string& key) {
+        const auto t0 = Clock::now();
+        std::string actual = engine->get(key);
+        const auto t1 = Clock::now();
+        metrics.record(t1 - t0);
+        model.check(key, actual);  // outside the timed region
+    }
 
-        int op = opDist(gen);
-        int keyId = keyDist(gen);
-        std::string key = generateKey(keyId);
-
-        if (op == 0) {
-            // Read
-            engine.get(key);
-        } else {
-            // Update
-            std::string value = generateValue(config.valueSize, gen);
-            engine.put(key, value);
+    // Untimed: every key ever written must read back correctly; never-written keys must be absent.
+    void verifyAll(int absentProbes) {
+        for (const auto& [key, value] : model.expected) {
+            ++finalChecked;
+            if (engine->get(key) != value) ++finalWrong;
         }
-
-        auto opEnd = std::chrono::high_resolution_clock::now();
-        double latency_us = std::chrono::duration<double, std::micro>(opEnd - opStart).count();
-        metrics.recordLatency(latency_us);
-    }
-
-    metrics.end();
-    printMetrics(metrics);
-
-    std::filesystem::remove_all(benchDir);
-}
-
-// Workload B: Read-Mostly (95% read, 5% update)
-void runWorkloadB(const BenchmarkConfig& config) {
-    printBenchmarkHeader("Workload B", "Read-Mostly (95% read, 5% update)");
-
-    std::string benchDir = "/tmp/lsm_bench_b";
-    if (std::filesystem::exists(benchDir)) {
-        std::filesystem::remove_all(benchDir);
-    }
-    std::filesystem::create_directories(benchDir);
-
-    LSMEngine engine(benchDir, config.flushThreshold, config.maxLevels);
-    BenchmarkMetrics metrics;
-    std::mt19937 gen(42);
-    std::uniform_int_distribution<> opDist(0, 99);  // 0-94 = read, 95-99 = update
-
-    // Pre-populate
-    std::cout << "Pre-populating with " << config.numOperations / 2 << " keys...\n";
-    for (int i = 0; i < config.numOperations / 2; ++i) {
-        std::string key = generateKey(i);
-        std::string value = generateValue(config.valueSize, gen);
-        engine.put(key, value);
-    }
-
-    std::cout << "Running benchmark...\n";
-    metrics.start();
-
-    std::uniform_int_distribution<> keyDist(0, config.numOperations / 2 - 1);
-
-    for (int i = 0; i < config.numOperations; ++i) {
-        auto opStart = std::chrono::high_resolution_clock::now();
-
-        int op = opDist(gen);
-        int keyId = keyDist(gen);
-        std::string key = generateKey(keyId);
-
-        if (op < 95) {
-            // Read (95%)
-            engine.get(key);
-        } else {
-            // Update (5%)
-            std::string value = generateValue(config.valueSize, gen);
-            engine.put(key, value);
+        for (int i = 0; i < absentProbes; ++i) {
+            ++finalChecked;
+            if (!engine->get("absent" + std::to_string(i)).empty()) ++finalWrong;
         }
-
-        auto opEnd = std::chrono::high_resolution_clock::now();
-        double latency_us = std::chrono::duration<double, std::micro>(opEnd - opStart).count();
-        metrics.recordLatency(latency_us);
     }
 
-    metrics.end();
-    printMetrics(metrics);
+    void report(const std::string& title, const tablefs::ReadStats& rs, const tablefs::DurabilityStats& ds) const {
+        std::cout << "\n== " << title << " ==\n";
+        std::cout << std::fixed;
+        std::cout << "  ops: " << metrics.latencies_us.size() << "   throughput: " << std::setprecision(0)
+                  << metrics.throughput() << " ops/s\n";
+        std::cout << std::setprecision(1) << "  latency us  p50 " << metrics.percentile(50) << "  p95 "
+                  << metrics.percentile(95) << "  p99 " << metrics.percentile(99) << "  p99.9 "
+                  << metrics.percentile(99.9) << "  max " << metrics.max() << "\n";
+        std::cout << "  reads checked during run: " << model.checkedReads - model.wrongReads << "/"
+                  << model.checkedReads << " correct\n";
+        std::cout << "  final read-back: " << finalChecked - finalWrong << "/" << finalChecked
+                  << " correct (" << model.expected.size() << " written keys + absent-key probes)\n";
 
-    std::filesystem::remove_all(benchDir);
-}
-
-// Workload C: Write-Heavy (100% insert)
-void runWorkloadC(const BenchmarkConfig& config) {
-    printBenchmarkHeader("Workload C", "Write-Heavy (100% insert)");
-
-    std::string benchDir = "/tmp/lsm_bench_c";
-    if (std::filesystem::exists(benchDir)) {
-        std::filesystem::remove_all(benchDir);
-    }
-    std::filesystem::create_directories(benchDir);
-
-    LSMEngine engine(benchDir, config.flushThreshold, config.maxLevels);
-    BenchmarkMetrics metrics;
-    std::mt19937 gen(42);
-
-    std::cout << "Running benchmark...\n";
-    metrics.start();
-
-    for (int i = 0; i < config.numOperations; ++i) {
-        auto opStart = std::chrono::high_resolution_clock::now();
-
-        std::string key = generateKey(i);
-        std::string value = generateValue(config.valueSize, gen);
-        engine.put(key, value);
-
-        auto opEnd = std::chrono::high_resolution_clock::now();
-        double latency_us = std::chrono::duration<double, std::micro>(opEnd - opStart).count();
-        metrics.recordLatency(latency_us);
-    }
-
-    metrics.end();
-    printMetrics(metrics);
-
-    std::filesystem::remove_all(benchDir);
-}
-
-// Workload D: Read-Latest (95% read recent, 5% insert)
-void runWorkloadD(const BenchmarkConfig& config) {
-    printBenchmarkHeader("Workload D", "Read-Latest (95% read recent, 5% insert)");
-
-    std::string benchDir = "/tmp/lsm_bench_d";
-    if (std::filesystem::exists(benchDir)) {
-        std::filesystem::remove_all(benchDir);
-    }
-    std::filesystem::create_directories(benchDir);
-
-    LSMEngine engine(benchDir, config.flushThreshold, config.maxLevels);
-    BenchmarkMetrics metrics;
-    std::mt19937 gen(42);
-    std::uniform_int_distribution<> opDist(0, 99);
-
-    // Pre-populate
-    std::cout << "Pre-populating with " << config.numOperations / 2 << " keys...\n";
-    for (int i = 0; i < config.numOperations / 2; ++i) {
-        std::string key = generateKey(i);
-        std::string value = generateValue(config.valueSize, gen);
-        engine.put(key, value);
-    }
-
-    std::cout << "Running benchmark...\n";
-    metrics.start();
-
-    int currentMaxKey = config.numOperations / 2;
-
-    for (int i = 0; i < config.numOperations; ++i) {
-        auto opStart = std::chrono::high_resolution_clock::now();
-
-        int op = opDist(gen);
-
-        if (op < 95) {
-            // Read recent keys (95%)
-            // Favor keys from the last 20% of inserted keys
-            int recentWindow = std::max(100, currentMaxKey / 5);
-            std::uniform_int_distribution<> recentDist(std::max(0, currentMaxKey - recentWindow), currentMaxKey - 1);
-            int keyId = recentDist(gen);
-            std::string key = generateKey(keyId);
-            engine.get(key);
-        } else {
-            // Insert new key (5%)
-            std::string key = generateKey(currentMaxKey++);
-            std::string value = generateValue(config.valueSize, gen);
-            engine.put(key, value);
+        const auto notInTable = rs.bloomSkips + rs.lookupMisses;
+        std::cout << "  SSTable probes during run: " << rs.tablesConsidered << ", skipped by bloom: "
+                  << rs.bloomSkips;
+        if (rs.tablesConsidered) {
+            std::cout << " (" << std::setprecision(1) << 100.0 * rs.bloomSkips / rs.tablesConsidered << "%)";
         }
-
-        auto opEnd = std::chrono::high_resolution_clock::now();
-        double latency_us = std::chrono::duration<double, std::micro>(opEnd - opStart).count();
-        metrics.recordLatency(latency_us);
+        std::cout << ", bloom false positives: " << rs.lookupMisses;
+        if (notInTable) {
+            std::cout << " (" << std::setprecision(2) << 100.0 * rs.lookupMisses / notInTable
+                      << "% of tables without the key)";
+        }
+        std::cout << "\n  fsyncs during run: " << ds.fileSyncs << " file, " << ds.dirSyncs << " dir\n";
+        std::cout << "  tables at end:";
+        for (int l = 0; l < cfg.maxLevels; ++l) {
+            std::cout << " L" << l << "="
+                      << tablefs::listLevel(dir + "/ssTables", l, cfg.blockFormat ? ".blk" : ".dat").size();
+        }
+        std::cout << "\n";
+        std::cout << "RESULT," << title.substr(0, 1) << "," << metrics.latencies_us.size() << ","
+                  << std::setprecision(0) << metrics.throughput() << "," << std::setprecision(1)
+                  << metrics.percentile(50) << "," << metrics.percentile(99) << "," << metrics.max() << ","
+                  << rs.tablesConsidered << "," << rs.bloomSkips << "," << rs.lookupMisses << ","
+                  << (ok() ? "ok" : "WRONG") << "\n";
     }
 
-    metrics.end();
-    printMetrics(metrics);
+    bool ok() const { return model.wrongReads == 0 && finalWrong == 0; }
 
-    std::filesystem::remove_all(benchDir);
+    const BenchmarkConfig& cfg;
+    std::string dir;
+    std::unique_ptr<LSMEngine> engine;
+    Metrics metrics;
+    Model model;
+    long finalChecked = 0;
+    long finalWrong = 0;
+};
+
+using Body = std::function<void(Run&, std::mt19937&)>;
+
+bool runWorkload(const BenchmarkConfig& cfg, const std::string& title, bool preload, const Body& body) {
+    Run run(cfg, title.substr(0, 1));
+    std::mt19937 gen(42);  // fixed seed: identical operation sequence every run
+    if (preload) run.load(cfg.numOperations / 2, gen);
+
+    tablefs::resetReadStats();
+    const auto syncBefore = tablefs::durabilityStats();
+    body(run, gen);
+    const auto rs = tablefs::readStats();
+    auto ds = tablefs::durabilityStats();
+    ds.fileSyncs -= syncBefore.fileSyncs;
+    ds.dirSyncs -= syncBefore.dirSyncs;
+
+    run.verifyAll(1000);
+    run.report(title, rs, ds);
+    return run.ok();
 }
 
-void printUsage(const char* progName) {
-    std::cout << "Usage: " << progName << " [options]\n";
-    std::cout << "Options:\n";
-    std::cout << "  -w <workload>    Workload to run (A, B, C, D, or all) [default: all]\n";
-    std::cout << "  -n <number>      Number of operations [default: 10000]\n";
-    std::cout << "  -v <size>        Value size in bytes [default: 100]\n";
-    std::cout << "  -h               Show this help message\n";
-    std::cout << "\nWorkloads:\n";
-    std::cout << "  A: Read-Heavy (50% read, 50% update)\n";
-    std::cout << "  B: Read-Mostly (95% read, 5% update)\n";
-    std::cout << "  C: Write-Heavy (100% insert)\n";
-    std::cout << "  D: Read-Latest (95% read recent, 5% insert)\n";
+void printUsage(const char* prog) {
+    std::cout << "Usage: " << prog << " [options]\n"
+              << "  -w <A|B|C|D|M|all>  workload [all]\n"
+              << "  -n <ops>            operations per workload [10000]; A/B/D/M preload n/2 keys\n"
+              << "  -v <bytes>          value size [100]\n"
+              << "  -f <entries>        MemTable flush threshold [100]\n"
+              << "  -t <tables>         compaction trigger, tables per level [4]\n"
+              << "  -p <rate>           bloom filter target false-positive rate [0.01]\n"
+              << "  --plain             use the plain-text SSTable format instead of block-based\n"
+              << "  -d <dir>            working directory [<tmp>/lsm_bench]\n"
+              << "\nWorkloads (uniform key choice; YCSB proper uses a zipfian distribution):\n"
+              << "  A  50% read / 50% update of existing keys\n"
+              << "  B  95% read / 5% update of existing keys\n"
+              << "  C  100% insert of new keys (no preload)\n"
+              << "  D  95% read of the most recent 20% of keys / 5% insert\n"
+              << "  M  100% read of keys that were never written (negative lookups)\n";
 }
 
 int main(int argc, char* argv[]) {
-    BenchmarkConfig config;
-
-    // Parse command-line arguments
+    BenchmarkConfig cfg;
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
+        const std::string arg = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) { printUsage(argv[0]); std::exit(1); }
+            return argv[++i];
+        };
+        if (arg == "-h" || arg == "--help") { printUsage(argv[0]); return 0; }
+        else if (arg == "-w") cfg.workload = next();
+        else if (arg == "-n") cfg.numOperations = std::stoi(next());
+        else if (arg == "-v") cfg.valueSize = std::stoi(next());
+        else if (arg == "-f") cfg.flushThreshold = std::stoi(next());
+        else if (arg == "-t") cfg.compactionTrigger = std::stoi(next());
+        else if (arg == "-p") cfg.bloomFpr = std::stod(next());
+        else if (arg == "-d") cfg.baseDir = next();
+        else if (arg == "--plain") cfg.blockFormat = false;
+        else { std::cerr << "Unknown argument: " << arg << "\n"; printUsage(argv[0]); return 1; }
+    }
+    if (cfg.numOperations < 2) { std::cerr << "-n must be at least 2\n"; return 1; }
 
-        if (arg == "-h" || arg == "--help") {
-            printUsage(argv[0]);
-            return 0;
-        } else if (arg == "-w" && i + 1 < argc) {
-            config.workload = argv[++i];
-        } else if (arg == "-n" && i + 1 < argc) {
-            config.numOperations = std::stoi(argv[++i]);
-        } else if (arg == "-v" && i + 1 < argc) {
-            config.valueSize = std::stoi(argv[++i]);
-        } else {
-            std::cerr << "Unknown argument: " << arg << "\n";
-            printUsage(argv[0]);
-            return 1;
+    std::cout << "LSM benchmark: " << cfg.numOperations << " ops/workload, " << cfg.valueSize
+              << "-byte values, flush every " << cfg.flushThreshold << " entries, compaction at "
+              << cfg.compactionTrigger << " tables/level, " << cfg.maxLevels << " levels, bloom target "
+              << cfg.bloomFpr << ", " << (cfg.blockFormat ? "block" : "plain") << " SSTables\n"
+              << "RESULT,workload,ops,ops_per_s,p50_us,p99_us,max_us,table_probes,bloom_skips,bloom_fp,check\n";
+
+    const int preload = cfg.numOperations / 2;
+    bool allOk = true;
+    auto want = [&](char w) { return cfg.workload == "all" || cfg.workload == std::string(1, w); };
+
+    if (want('A')) allOk &= runWorkload(cfg, "A: 50% read / 50% update", true, [&](Run& r, std::mt19937& g) {
+        std::uniform_int_distribution<> op(0, 1), key(0, preload - 1);
+        for (int i = 0; i < cfg.numOperations; ++i) {
+            const std::string k = makeKey(key(g));
+            if (op(g) == 0) r.get(k); else r.put(k, makeValue(cfg.valueSize, g));
         }
-    }
+    });
+    if (want('B')) allOk &= runWorkload(cfg, "B: 95% read / 5% update", true, [&](Run& r, std::mt19937& g) {
+        std::uniform_int_distribution<> op(0, 99), key(0, preload - 1);
+        for (int i = 0; i < cfg.numOperations; ++i) {
+            const std::string k = makeKey(key(g));
+            if (op(g) < 95) r.get(k); else r.put(k, makeValue(cfg.valueSize, g));
+        }
+    });
+    if (want('C')) allOk &= runWorkload(cfg, "C: 100% insert", false, [&](Run& r, std::mt19937& g) {
+        for (int i = 0; i < cfg.numOperations; ++i) r.put(makeKey(i), makeValue(cfg.valueSize, g));
+    });
+    if (want('D')) allOk &= runWorkload(cfg, "D: 95% read latest / 5% insert", true, [&](Run& r, std::mt19937& g) {
+        std::uniform_int_distribution<> op(0, 99);
+        int maxKey = preload;
+        for (int i = 0; i < cfg.numOperations; ++i) {
+            if (op(g) < 95) {
+                const int window = std::max(100, maxKey / 5);
+                std::uniform_int_distribution<> recent(std::max(0, maxKey - window), maxKey - 1);
+                r.get(makeKey(recent(g)));
+            } else {
+                r.put(makeKey(maxKey++), makeValue(cfg.valueSize, g));
+            }
+        }
+    });
+    if (want('M')) allOk &= runWorkload(cfg, "M: 100% read of absent keys", true, [&](Run& r, std::mt19937&) {
+        for (int i = 0; i < cfg.numOperations; ++i) r.get("missing" + std::to_string(i));
+    });
 
-    std::cout << "===================================\n";
-    std::cout << "    LSM Tree Benchmark Suite\n";
-    std::cout << "===================================\n";
-    std::cout << "Configuration:\n";
-    std::cout << "  Operations: " << config.numOperations << "\n";
-    std::cout << "  Value Size: " << config.valueSize << " bytes\n";
-    std::cout << "  Flush Threshold: " << config.flushThreshold << " entries\n";
-    std::cout << "  Max Levels: " << config.maxLevels << "\n";
-
-    // Run selected workloads
-    if (config.workload == "all" || config.workload == "A") {
-        runWorkloadA(config);
-    }
-
-    if (config.workload == "all" || config.workload == "B") {
-        runWorkloadB(config);
-    }
-
-    if (config.workload == "all" || config.workload == "C") {
-        runWorkloadC(config);
-    }
-
-    if (config.workload == "all" || config.workload == "D") {
-        runWorkloadD(config);
-    }
-
-    std::cout << "\n===================================\n";
-    std::cout << "   Benchmark Complete!\n";
-    std::cout << "===================================\n";
-
-    return 0;
+    std::cout << "\n" << (allOk ? "All reads correct." : "READ CHECK FAILED: the engine returned wrong values.")
+              << "\n";
+    return allOk ? 0 : 2;
 }
