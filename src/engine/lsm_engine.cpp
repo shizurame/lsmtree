@@ -11,6 +11,7 @@ LSMEngine::LSMEngine(const std::string& baseDir, int flushThreshold, int maxLeve
       flushThreshold(flushThreshold),
       maxLevels(maxLevels),
       useBlockBasedFormat(useBlockBasedFormat) {
+    tablefs::removeStaleTempFiles(getSSTableBaseDir());  // half-written tables from a crash
     WALWriter::replay(baseDir + "/wal.log", memTable);
 }
 
@@ -19,8 +20,8 @@ std::string LSMEngine::getSSTableBaseDir() const {
 }
 
 void LSMEngine::put(const std::string& key, const std::string& value) {
+    wal.logPut(key, value);  // log first, then apply
     memTable.put(key, value);
-    wal.logPut(key, value);
     if (memTable.size() >= static_cast<std::size_t>(flushThreshold)) {
         flush();
     }
@@ -66,8 +67,8 @@ std::vector<std::pair<std::string, std::string>> LSMEngine::scan(const std::stri
 }
 
 void LSMEngine::remove(const std::string& key) {
+    wal.logDelete(key);  // log first, then apply
     memTable.remove(key);
-    wal.logDelete(key);
 
     if (memTable.size() >= static_cast<std::size_t>(flushThreshold)) {
         flush();
@@ -75,13 +76,12 @@ void LSMEngine::remove(const std::string& key) {
 }
 
 void LSMEngine::flush() {
-    if (useBlockBasedFormat) {
-        BlockSSTable::writeToFile(memTable.data(), getSSTableBaseDir(), 0);
-    } else {
-        SSTable::writeToFile(memTable.data(), getSSTableBaseDir(), 0);
-    }
+    if (memTable.size() == 0) return;
+    // The table is fsynced and renamed into place before the WAL is truncated,
+    // so a crash at any point leaves the data in the WAL, the table, or both.
+    tableFormat().write(memTable.data(), getSSTableBaseDir(), 0);
     memTable.clear();
-    wal.clear();  // Clear WAL after successful flush
+    wal.clear();
 }
 
 void LSMEngine::manualCompact() {

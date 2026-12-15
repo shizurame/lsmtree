@@ -3,6 +3,7 @@
 // (block-based ".blk" and plain-text ".dat").
 #include <gtest/gtest.h>
 #include <chrono>
+#include <fstream>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -241,4 +242,55 @@ TEST_P(StorageTest, TombstonesAreDroppedWhenCompactedIntoLastLevel) {
     EXPECT_EQ(engine.get("k"), "");
     EXPECT_EQ(engine.get("p1"), "");
     EXPECT_TRUE(tableFiles().empty()) << "nothing live remains, so no table should be written";
+}
+
+// ---------------------------------------------------------------------------
+// Bug 4: compaction deleted its inputs before writing its output, and nothing
+// was fsynced. A failure (or crash) mid-compaction lost data.
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, FailedCompactionLosesNoData) {
+    LSMEngine engine(dir, 2, 3, blockFormat());
+    for (int i = 0; i < 4; ++i) engine.put(key(i), "v" + std::to_string(i));  // 2 flushes
+    ASSERT_EQ(tableFilesInLevel(0).size(), 2u);
+
+    // Make the output level unwritable so writing the compacted table fails.
+    const fs::path level1 = fs::path(dir) / "ssTables" / "1";
+    fs::create_directories(level1);
+    fs::permissions(level1, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace);
+
+    EXPECT_ANY_THROW(engine.manualCompact());
+    fs::permissions(level1, fs::perms::owner_all, fs::perm_options::replace);
+
+    EXPECT_EQ(tableFilesInLevel(0).size(), 2u) << "inputs must survive a failed compaction";
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(engine.get(key(i)), "v" + std::to_string(i));
+
+    // And the retried compaction succeeds.
+    engine.manualCompact();
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(engine.get(key(i)), "v" + std::to_string(i));
+}
+
+TEST_P(StorageTest, StaleTempFilesFromACrashAreIgnoredAndRemoved) {
+    {
+        LSMEngine engine(dir, 1000, 3, blockFormat());
+        engine.put("k", "v");
+        engine.flush();
+    }
+    // Simulate a crash mid-write: a half-written temp table next to the real one.
+    const fs::path stale = fs::path(dir) / "ssTables" / "0" / ("sstable_2" + ext() + ".tmp");
+    { std::ofstream(stale) << "garbage"; }
+
+    LSMEngine engine(dir, 1000, 3, blockFormat());
+    EXPECT_FALSE(fs::exists(stale));
+    EXPECT_EQ(engine.get("k"), "v");
+}
+
+TEST_P(StorageTest, FlushIsFsynced) {
+    LSMEngine engine(dir, 1000, 3, blockFormat());
+    engine.put("k", "v");
+    const auto before = tablefs::durabilityStats();
+    engine.flush();
+    const auto after = tablefs::durabilityStats();
+    EXPECT_GE(after.fileSyncs - before.fileSyncs, 2u) << "table and bloom file must be fsynced";
+    EXPECT_GE(after.dirSyncs - before.dirSyncs, 1u) << "directory must be fsynced after rename";
 }

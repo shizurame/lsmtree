@@ -24,9 +24,11 @@ std::string BlockSSTable::writeToFile(
     int sstableId = getNextSSTableID(levelPath);
     std::string filename = levelPath + "/sstable_" + std::to_string(sstableId) + ".blk";
 
-    std::ofstream file(filename, std::ios::binary);
+    // Written under a temporary name and renamed into place once fsynced.
+    const std::filesystem::path tmpTable = tablefs::tempPathFor(filename);
+    std::ofstream file(tmpTable, std::ios::binary | std::ios::trunc);
     if (!file.is_open()) {
-        throw std::runtime_error("Failed to open file for writing: " + filename);
+        throw std::runtime_error("Failed to open file for writing: " + tmpTable.string());
     }
 
     std::vector<BlockIndex> index;
@@ -106,15 +108,22 @@ std::string BlockSSTable::writeToFile(
     file.write(reinterpret_cast<const char*>(&footer.magicNumber), sizeof(uint32_t));
 
     file.close();
-
-    // Write bloom filter
-    std::string bloomFile = filename + ".bloom";
-    std::ofstream bloomOut(bloomFile);
-    if (bloomOut.is_open()) {
-        bloomOut << bloom.serialize();
-        bloomOut.close();
+    if (!file) {
+        throw std::runtime_error("Failed to write SSTable: " + tmpTable.string());
     }
 
+    // Write bloom filter
+    const std::filesystem::path bloomFile = filename + ".bloom";
+    const std::filesystem::path tmpBloom = tablefs::tempPathFor(bloomFile);
+    std::ofstream bloomOut(tmpBloom, std::ios::binary | std::ios::trunc);
+    bloomOut << bloom.serialize();
+    bloomOut.close();
+    if (!bloomOut) {
+        throw std::runtime_error("Failed to write bloom filter: " + tmpBloom.string());
+    }
+
+    // fsync both, rename the bloom filter first and the table last, fsync the directory.
+    tablefs::commitFiles({{tmpBloom, bloomFile}, {tmpTable, filename}});
     return filename;
 }
 

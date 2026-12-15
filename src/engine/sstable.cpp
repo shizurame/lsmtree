@@ -12,12 +12,15 @@ std::string SSTable::writeToFile(const std::map<std::string, std::string>& data,
     std::string path = directory + "/" + std::to_string(level);
     std::filesystem::create_directories(path);
     int sstable_id = getNextSSTableID(path);
-    std::ostringstream filename;
-    filename << path << "/sstable_" << sstable_id << ".dat";
-    std::ofstream file(filename.str());
+    std::ostringstream filenameStream;
+    filenameStream << path << "/sstable_" << sstable_id << ".dat";
+    const std::string filename = filenameStream.str();
 
+    // Written under temporary names and renamed into place once fsynced.
+    const std::filesystem::path tmpTable = tablefs::tempPathFor(filename);
+    std::ofstream file(tmpTable, std::ios::trunc);
     if (!file.is_open()) {
-        throw std::runtime_error("Failed to open SSTable file: " + filename.str());
+        throw std::runtime_error("Failed to open SSTable file: " + tmpTable.string());
     }
 
     BloomFilter bloom;
@@ -26,15 +29,26 @@ std::string SSTable::writeToFile(const std::map<std::string, std::string>& data,
         file << key << "\t" << value << "\n";
         bloom.add(key);
     }
+    file.close();
+    if (!file) {
+        throw std::runtime_error("Failed to write SSTable: " + tmpTable.string());
+    }
 
-    std::string bloomFile = filename.str() + ".bloom";
-    std::ofstream bloomOut(bloomFile);
+    const std::filesystem::path bloomFile = filename + ".bloom";
+    const std::filesystem::path tmpBloom = tablefs::tempPathFor(bloomFile);
+    std::ofstream bloomOut(tmpBloom, std::ios::binary | std::ios::trunc);
     if (!bloomOut.is_open()) {
-        throw std::runtime_error("Failed to open bloom filter file: " + bloomFile);
+        throw std::runtime_error("Failed to open bloom filter file: " + tmpBloom.string());
     }
     bloomOut << bloom.serialize();
+    bloomOut.close();
+    if (!bloomOut) {
+        throw std::runtime_error("Failed to write bloom filter: " + tmpBloom.string());
+    }
 
-    return filename.str();
+    // fsync both, rename the bloom filter first and the table last, fsync the directory.
+    tablefs::commitFiles({{tmpBloom, bloomFile}, {tmpTable, filename}});
+    return filename;
 }
 
 int SSTable::getNextSSTableID(const std::string& directory) {

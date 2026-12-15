@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
@@ -39,6 +40,30 @@ struct TableFormat {
 };
 
 bool isTombstone(const std::string& value);
+
+// ---- Durable writes -------------------------------------------------------
+// A table is written to "<final>.tmp", fsynced, renamed into place, and the
+// directory is fsynced. A crash leaves either the old state or the complete new
+// table, never a partial one under a real name. On macOS, fsync() does not
+// flush the drive's write cache, so F_FULLFSYNC is used there.
+
+struct DurabilityStats {
+    std::uint64_t fileSyncs = 0;
+    std::uint64_t dirSyncs = 0;
+};
+DurabilityStats durabilityStats();
+
+std::filesystem::path tempPathFor(const std::filesystem::path& finalPath);
+void syncFile(const std::filesystem::path& file);
+void syncDir(const std::filesystem::path& dir);
+
+// fsyncs each temp file, renames each to its final path (in order), then fsyncs
+// the directory. Pass the table last so it only becomes visible once its
+// companion files (bloom filter) are in place.
+void commitFiles(const std::vector<std::pair<std::filesystem::path, std::filesystem::path>>& tempToFinal);
+
+// Removes "*.tmp" files left in level directories by a crash mid-write.
+void removeStaleTempFiles(const std::string& sstableDir);
 
 // Parses "sstable_<id><ext>"; returns -1 if the name does not match.
 int parseTableId(const std::filesystem::path& file, const std::string& ext);

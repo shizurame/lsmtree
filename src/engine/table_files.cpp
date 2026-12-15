@@ -6,6 +6,12 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <stdexcept>
+#include <system_error>
+
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -29,6 +35,71 @@ bool bloomMightContain(const fs::path& table, const std::string& key) {
 }
 
 }  // namespace
+
+namespace {
+DurabilityStats g_durability;
+
+void fsyncPathOrThrow(const fs::path& p, int flags) {
+    const int fd = ::open(p.c_str(), flags);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "open for fsync: " + p.string());
+    }
+    int rc = -1;
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    rc = ::fcntl(fd, F_FULLFSYNC);  // flush through the drive cache
+    if (rc != 0) rc = ::fsync(fd);  // some filesystems do not support F_FULLFSYNC
+#else
+    rc = ::fsync(fd);
+#endif
+    const int savedErrno = errno;
+    ::close(fd);
+    if (rc != 0) {
+        throw std::system_error(savedErrno, std::generic_category(), "fsync: " + p.string());
+    }
+}
+}  // namespace
+
+DurabilityStats durabilityStats() {
+    return g_durability;
+}
+
+fs::path tempPathFor(const fs::path& finalPath) {
+    return fs::path(finalPath.string() + ".tmp");
+}
+
+void syncFile(const fs::path& file) {
+    fsyncPathOrThrow(file, O_RDONLY);
+    ++g_durability.fileSyncs;
+}
+
+void syncDir(const fs::path& dir) {
+    fsyncPathOrThrow(dir, O_RDONLY | O_DIRECTORY);
+    ++g_durability.dirSyncs;
+}
+
+void commitFiles(const std::vector<std::pair<fs::path, fs::path>>& tempToFinal) {
+    for (const auto& [tmp, final] : tempToFinal) syncFile(tmp);
+    for (const auto& [tmp, final] : tempToFinal) fs::rename(tmp, final);
+    std::vector<fs::path> dirs;
+    for (const auto& [tmp, final] : tempToFinal) {
+        const fs::path dir = final.parent_path();
+        if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) dirs.push_back(dir);
+    }
+    for (const auto& dir : dirs) syncDir(dir);
+}
+
+void removeStaleTempFiles(const std::string& sstableDir) {
+    std::error_code ec;
+    if (!fs::is_directory(sstableDir, ec)) return;
+    for (const auto& levelDir : fs::directory_iterator(sstableDir)) {
+        if (!levelDir.is_directory()) continue;
+        for (const auto& entry : fs::directory_iterator(levelDir.path())) {
+            if (entry.is_regular_file() && entry.path().extension() == ".tmp") {
+                fs::remove(entry.path(), ec);
+            }
+        }
+    }
+}
 
 bool isTombstone(const std::string& value) {
     return value == MemTable::TOMBSTONE;
@@ -148,13 +219,23 @@ void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int lev
         std::erase_if(merged, [](const auto& kv) { return isTombstone(kv.second); });
     }
 
-    for (const auto& table : inputs) {
-        fs::remove(table.path);
-        fs::remove(table.path.string() + ".bloom");
-    }
+    // Order matters for crash safety: the output is written, fsynced and renamed
+    // into place (inside fmt.write) before any input is deleted. A crash between
+    // the two steps leaves the same data in both places, which reads resolve
+    // correctly (the inputs are in a newer position) and the next compaction
+    // merges away.
     if (!merged.empty()) {
         fmt.write(merged, sstableDir, target);
     }
+
+    std::vector<fs::path> touchedDirs;
+    for (const auto& table : inputs) {
+        fs::remove(table.path);
+        fs::remove(table.path.string() + ".bloom");
+        const fs::path dir = table.path.parent_path();
+        if (std::find(touchedDirs.begin(), touchedDirs.end(), dir) == touchedDirs.end()) touchedDirs.push_back(dir);
+    }
+    for (const auto& dir : touchedDirs) syncDir(dir);
 }
 
 }  // namespace tablefs
