@@ -1,9 +1,13 @@
 cmake_minimum_required(VERSION 3.15)
 project(lsm_tree_cpp)
 
-set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Default to an optimised build; benchmark numbers are only meaningful with -O2/-O3.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 
 # Include source directories

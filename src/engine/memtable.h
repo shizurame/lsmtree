@@ -1,5 +1,7 @@
 #pragma once
 #include <map>
+#include <optional>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -26,9 +28,10 @@ class MemTable {
             return table;
         };
 
-        const int& size() const{
+        // Returned by value: returning a reference here bound it to a temporary (UB).
+        std::size_t size() const{
             return table.size();
-        };
+        }
 
         void clear(){
             table.clear();

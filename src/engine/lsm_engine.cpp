@@ -20,7 +20,7 @@ std::string LSMEngine::getSSTableBaseDir() const {
 void LSMEngine::put(const std::string& key, const std::string& value) {
     memTable.put(key, value);
     wal.logPut(key, value);
-    if (memTable.size() >= flushThreshold) {
+    if (memTable.size() >= static_cast<std::size_t>(flushThreshold)) {
         flush();
     }
 }
@@ -75,7 +75,7 @@ void LSMEngine::remove(const std::string& key) {
     memTable.remove(key);
     wal.logDelete(key);
 
-    if (memTable.size() >= flushThreshold) {
+    if (memTable.size() >= static_cast<std::size_t>(flushThreshold)) {
         flush();
     }
 }

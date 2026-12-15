@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 #include "engine/memtable.h"
+#include <type_traits>
+#include <utility>
 
 class MemTableTest : public ::testing::Test {
 protected:
@@ -100,4 +102,15 @@ TEST_F(MemTableTest, KeysAreSorted) {
     EXPECT_EQ(it->first, "mango");
     ++it;
     EXPECT_EQ(it->first, "zebra");
+}
+// Regression: size() used to return `const int&` bound to a temporary, which is
+// undefined behaviour (garbage values / crashes, notably with GCC and -O2).
+TEST_F(MemTableTest, SizeReturnsByValue) {
+    static_assert(!std::is_reference_v<decltype(std::declval<const MemTable&>().size())>,
+                  "MemTable::size() must return by value");
+    for (int i = 0; i < 1000; ++i) {
+        memtable.put("k" + std::to_string(i), "v");
+    }
+    const auto n = memtable.size();
+    EXPECT_EQ(n, 1000u);
 }

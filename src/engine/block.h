@@ -8,7 +8,7 @@
 
 class Block {
 public:
-    static const size_t MAX_BLOCK_SIZE = 4096;  // 4KB
+    static constexpr size_t MAX_BLOCK_SIZE = 4096;  // 4KB
 
     Block() = default;
 
@@ -58,5 +58,5 @@ private:
     static size_t calculateEntrySize(const std::string& key, const std::string& value);
 
     // Header size: num_entries (4 bytes) + block_size (4 bytes)
-    static const size_t HEADER_SIZE = 8;
+    static constexpr size_t HEADER_SIZE = 8;
 };

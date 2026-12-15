@@ -4,6 +4,8 @@
 #include <sstream>
 #include <iostream>
 #include <stdexcept>
+#include <algorithm>
+#include <cctype>
 
 struct LSMConfig {
     std::string baseDir = "data";

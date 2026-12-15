@@ -1,5 +1,6 @@
 #pragma once
-#include <bitset>
+#include <cstddef>
+#include <vector>
 #include <string>
 #include <functional>
 

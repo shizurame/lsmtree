@@ -83,7 +83,9 @@ TEST_F(RangeQueryTest, ScanResultsAreSorted) {
     memtable.put("mango", "m");
     memtable.put("banana", "b");
 
-    auto results = memtable.scan("a", "z");
+    // End bound is inclusive and compared lexicographically: "zebra" > "z",
+    // so the range must extend past "z" to include it.
+    auto results = memtable.scan("a", "zz");
 
     ASSERT_EQ(results.size(), 4);
     EXPECT_EQ(results[0].first, "apple");

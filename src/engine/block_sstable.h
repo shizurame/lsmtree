@@ -4,6 +4,7 @@
 #include <map>
 #include <vector>
 #include <cstdint>
+#include <cstddef>
 
 class BlockSSTable {
 public:
@@ -56,8 +57,8 @@ private:
         uint32_t numBlocks;    // Number of data blocks
         uint32_t magicNumber;  // Magic number for validation (0xBEEFCAFE)
 
-        static const uint32_t MAGIC = 0xBEEFCAFE;
-        static const size_t SIZE = 20;  // Total footer size in bytes
+        static constexpr uint32_t MAGIC = 0xBEEFCAFE;
+        static constexpr size_t SIZE = 20;  // Total footer size in bytes
     };
 
     // Read the footer from a file

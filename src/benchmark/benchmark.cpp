@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <filesystem>
+#include <sstream>
 
 // Benchmark configuration
 struct BenchmarkConfig {
