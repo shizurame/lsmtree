@@ -1,5 +1,6 @@
 #include "engine/lsm_engine.h"
 #include "engine/sstable.h"
+#include "engine/block_sstable.h"
 #include "config/lsm_config.h"
 #include <iostream>
 #include <filesystem>
@@ -35,7 +36,8 @@ int main(int argc, char* argv[])
         std::filesystem::create_directories(config.baseDir + "/ssTables/" + std::to_string(i));
     }
 
-    LSMEngine engine(config.baseDir, config.flushThreshold, config.maxLevels, config.useBlockBasedFormat);
+    LSMEngine engine(config.baseDir, config.flushThreshold, config.maxLevels, config.useBlockBasedFormat,
+                     config.bloomFalsePositiveRate, config.compactionTrigger);
 
     std::string cmd;
     printHelp();
@@ -79,7 +81,9 @@ int main(int argc, char* argv[])
         {
             std::string filename, key;
             std::cin >> filename >> key;
-            std::string value = SSTable::readFromFile(filename, key);
+            const bool isBlock = std::filesystem::path(filename).extension() == ".blk";
+            std::string value = isBlock ? BlockSSTable::readFromFile(filename, key)
+                                        : SSTable::readFromFile(filename, key);
             std::cout << value << "\n";
         }
         else if (cmd == "scan")

@@ -2,5 +2,6 @@
   "baseDir": "data",
   "flushThreshold": 3,
   "maxLevels": 5,
-  "bloomFilterSize": 512
+  "compactionTrigger": 2,
+  "bloomFalsePositiveRate": 0.01
 }

@@ -2,6 +2,7 @@
   "baseDir": "data",
   "flushThreshold": 100,
   "maxLevels": 5,
-  "bloomFilterSize": 1024,
+  "compactionTrigger": 4,
+  "bloomFalsePositiveRate": 0.01,
   "useBlockBasedFormat": true
 }

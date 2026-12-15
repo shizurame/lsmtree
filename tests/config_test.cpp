@@ -26,7 +26,9 @@ TEST_F(ConfigTest, LoadDefaultConfig) {
     EXPECT_EQ(config.baseDir, "data");
     EXPECT_EQ(config.flushThreshold, 100);
     EXPECT_EQ(config.maxLevels, 5);
-    EXPECT_EQ(config.bloomFilterSize, 1024);
+    EXPECT_EQ(config.compactionTrigger, 4);
+    EXPECT_DOUBLE_EQ(config.bloomFalsePositiveRate, 0.01);
+    EXPECT_TRUE(config.useBlockBasedFormat);
 }
 
 TEST_F(ConfigTest, LoadValidConfigFile) {
@@ -34,7 +36,8 @@ TEST_F(ConfigTest, LoadValidConfigFile) {
   "baseDir": "test_data",
   "flushThreshold": 50,
   "maxLevels": 7,
-  "bloomFilterSize": 2048
+  "compactionTrigger": 6,
+  "bloomFalsePositiveRate": 0.001
 })");
 
     LSMConfig config = LSMConfig::load(test_config_path);
@@ -42,7 +45,8 @@ TEST_F(ConfigTest, LoadValidConfigFile) {
     EXPECT_EQ(config.baseDir, "test_data");
     EXPECT_EQ(config.flushThreshold, 50);
     EXPECT_EQ(config.maxLevels, 7);
-    EXPECT_EQ(config.bloomFilterSize, 2048);
+    EXPECT_EQ(config.compactionTrigger, 6);
+    EXPECT_DOUBLE_EQ(config.bloomFalsePositiveRate, 0.001);  // last key, no trailing comma
 }
 
 TEST_F(ConfigTest, LoadNonExistentFileUsesDefaults) {
@@ -52,7 +56,7 @@ TEST_F(ConfigTest, LoadNonExistentFileUsesDefaults) {
     EXPECT_EQ(config.baseDir, "data");
     EXPECT_EQ(config.flushThreshold, 100);
     EXPECT_EQ(config.maxLevels, 5);
-    EXPECT_EQ(config.bloomFilterSize, 1024);
+    EXPECT_DOUBLE_EQ(config.bloomFalsePositiveRate, 0.01);
 }
 
 TEST_F(ConfigTest, LoadMinimalConfig) {
@@ -60,7 +64,7 @@ TEST_F(ConfigTest, LoadMinimalConfig) {
   "baseDir": "minimal_data",
   "flushThreshold": 10,
   "maxLevels": 3,
-  "bloomFilterSize": 512
+  "bloomFalsePositiveRate": 0.05
 })");
 
     LSMConfig config = LSMConfig::load(test_config_path);
@@ -68,7 +72,7 @@ TEST_F(ConfigTest, LoadMinimalConfig) {
     EXPECT_EQ(config.baseDir, "minimal_data");
     EXPECT_EQ(config.flushThreshold, 10);
     EXPECT_EQ(config.maxLevels, 3);
-    EXPECT_EQ(config.bloomFilterSize, 512);
+    EXPECT_DOUBLE_EQ(config.bloomFalsePositiveRate, 0.05);  // last key, no trailing comma
 }
 
 TEST_F(ConfigTest, ConfigPrintDoesNotCrash) {
@@ -84,13 +88,14 @@ TEST_F(ConfigTest, LoadConfigWithComments) {
   "baseDir": "data_with_comments",
   "flushThreshold": 25,
   "maxLevels": 4,
-  "bloomFilterSize": 1024
+  "useBlockBasedFormat": false
 })");
 
     LSMConfig config = LSMConfig::load(test_config_path);
 
     EXPECT_EQ(config.baseDir, "data_with_comments");
     EXPECT_EQ(config.flushThreshold, 25);
+    EXPECT_FALSE(config.useBlockBasedFormat);
 }
 
 TEST_F(ConfigTest, LoadConfigWithWhitespace) {
@@ -99,7 +104,7 @@ TEST_F(ConfigTest, LoadConfigWithWhitespace) {
         "baseDir"         :    "data"     ,
         "flushThreshold"  :    200        ,
         "maxLevels"       :    6          ,
-        "bloomFilterSize" :    4096
+        "compactionTrigger" :  8
     }
     )");
 
@@ -108,5 +113,21 @@ TEST_F(ConfigTest, LoadConfigWithWhitespace) {
     EXPECT_EQ(config.baseDir, "data");
     EXPECT_EQ(config.flushThreshold, 200);
     EXPECT_EQ(config.maxLevels, 6);
-    EXPECT_EQ(config.bloomFilterSize, 4096);
+    EXPECT_EQ(config.compactionTrigger, 8);
+}
+
+TEST_F(ConfigTest, MissingAndInvalidKeysKeepDefaults) {
+    writeConfigFile(R"({
+  "baseDir": "my data dir",
+  "flushThreshold": -5,
+  "bloomFalsePositiveRate": 2.0,
+  "bloomFilterSize": 1024
+})");
+
+    LSMConfig config = LSMConfig::load(test_config_path);
+
+    EXPECT_EQ(config.baseDir, "my data dir");  // spaces inside strings are kept
+    EXPECT_EQ(config.flushThreshold, 100);     // invalid: default
+    EXPECT_DOUBLE_EQ(config.bloomFalsePositiveRate, 0.01);  // out of range: default
+    EXPECT_EQ(config.maxLevels, 5);            // missing: default
 }
