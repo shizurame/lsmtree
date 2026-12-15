@@ -12,8 +12,9 @@ public:
 
     Block() = default;
 
-    // Add an entry to the block
-    // Returns false if block would exceed MAX_BLOCK_SIZE
+    // Add an entry to the block.
+    // Returns false if the block is non-empty and would exceed MAX_BLOCK_SIZE;
+    // an empty block always accepts the entry (it may then exceed the limit).
     bool addEntry(const std::string& key, const std::string& value);
 
     // Check if block is full

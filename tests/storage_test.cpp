@@ -294,3 +294,27 @@ TEST_P(StorageTest, FlushIsFsynced) {
     EXPECT_GE(after.fileSyncs - before.fileSyncs, 2u) << "table and bloom file must be fsynced";
     EXPECT_GE(after.dirSyncs - before.dirSyncs, 1u) << "directory must be fsynced after rename";
 }
+
+// ---------------------------------------------------------------------------
+// Block writer silently dropped entries that did not fit the current 4 KB
+// block (Block::addEntry's false return was ignored), and could never store a
+// value larger than a block.
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, LargeValuesSurviveFlush) {
+    LSMEngine engine(dir, 1000, 3, blockFormat());
+    std::map<std::string, std::string> expected;
+    for (int i = 0; i < 40; ++i) {
+        // Mix of sizes, including ones that leave a block just under "full"
+        // and ones larger than a whole 4 KB block.
+        const size_t size = (i % 4 == 0) ? 600 : (i % 4 == 1) ? 5000 : (i % 4 == 2) ? 1 : 3000;
+        expected[key(i)] = std::string(size, static_cast<char>('a' + i % 26));
+        engine.put(key(i), expected[key(i)]);
+    }
+    engine.flush();
+
+    int correct = 0;
+    for (const auto& [k, v] : expected) correct += engine.get(k) == v;
+    EXPECT_EQ(correct, 40);
+    EXPECT_EQ(engine.scan(key(0), key(39)).size(), 40u);
+}

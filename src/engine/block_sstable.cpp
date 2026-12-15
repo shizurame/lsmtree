@@ -35,42 +35,37 @@ std::string BlockSSTable::writeToFile(
     Block currentBlock;
     BloomFilter bloom;
 
-    // Write data blocks
-    for (const auto& [key, value] : data) {
-        if (currentBlock.isFull()) {
-            // Write current block
-            uint64_t blockOffset = file.tellp();
-            std::vector<uint8_t> blockData = currentBlock.serialize();
-
-            BlockIndex indexEntry;
-            indexEntry.firstKey = currentBlock.getFirstKey();
-            indexEntry.lastKey = currentBlock.getLastKey();
-            indexEntry.offset = blockOffset;
-            indexEntry.size = static_cast<uint32_t>(blockData.size());
-
-            file.write(reinterpret_cast<const char*>(blockData.data()), blockData.size());
-            index.push_back(indexEntry);
-
-            currentBlock.clear();
-        }
-
-        currentBlock.addEntry(key, value);
-        bloom.add(key);
-    }
-
-    // Write last block if not empty
-    if (!currentBlock.isEmpty()) {
-        uint64_t blockOffset = file.tellp();
+    auto writeBlock = [&]() {
         std::vector<uint8_t> blockData = currentBlock.serialize();
 
         BlockIndex indexEntry;
         indexEntry.firstKey = currentBlock.getFirstKey();
         indexEntry.lastKey = currentBlock.getLastKey();
-        indexEntry.offset = blockOffset;
+        indexEntry.offset = static_cast<uint64_t>(file.tellp());
         indexEntry.size = static_cast<uint32_t>(blockData.size());
 
-        file.write(reinterpret_cast<const char*>(blockData.data()), blockData.size());
+        file.write(reinterpret_cast<const char*>(blockData.data()), static_cast<std::streamsize>(blockData.size()));
         index.push_back(indexEntry);
+        currentBlock.clear();
+    };
+
+    // Write data blocks
+    for (const auto& [key, value] : data) {
+        if (currentBlock.isFull()) {
+            writeBlock();
+        }
+        if (!currentBlock.addEntry(key, value)) {
+            // Entry does not fit: close this block and start a new one.
+            // An empty block always accepts an entry, so nothing is dropped.
+            writeBlock();
+            currentBlock.addEntry(key, value);
+        }
+        bloom.add(key);
+    }
+
+    // Write last block if not empty
+    if (!currentBlock.isEmpty()) {
+        writeBlock();
     }
 
     // Write index

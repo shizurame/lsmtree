@@ -19,7 +19,9 @@ bool Block::addEntry(const std::string& key, const std::string& value) {
         newSize += HEADER_SIZE;
     }
 
-    if (newSize > MAX_BLOCK_SIZE) {
+    // An empty block always accepts one entry, so values larger than a block
+    // are stored in a single oversized block rather than being rejected.
+    if (newSize > MAX_BLOCK_SIZE && !isEmpty()) {
         return false;  // Block would be too large
     }
 

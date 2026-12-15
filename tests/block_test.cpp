@@ -105,3 +105,14 @@ TEST(BlockTest, EmptyBlockSerialization) {
     EXPECT_TRUE(deserialized.isEmpty());
     EXPECT_EQ(deserialized.getNumEntries(), 0);
 }
+
+TEST(BlockTest, EmptyBlockAcceptsOversizedEntry) {
+    Block block;
+    std::string huge(Block::MAX_BLOCK_SIZE * 2, 'x');
+    EXPECT_TRUE(block.addEntry("big", huge));  // never rejected, or the writer would drop it
+    EXPECT_FALSE(block.addEntry("next", "v")); // but nothing else joins an over-full block
+
+    Block roundTrip = Block::deserialize(block.serialize());
+    ASSERT_TRUE(roundTrip.find("big").has_value());
+    EXPECT_EQ(roundTrip.find("big")->size(), huge.size());
+}
