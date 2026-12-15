@@ -16,7 +16,8 @@ int BlockSSTable::getNextSSTableID(const std::string& directory) {
 std::string BlockSSTable::writeToFile(
     const std::map<std::string, std::string>& data,
     const std::string& directory,
-    const int& level
+    const int& level,
+    double bloomFalsePositiveRate
 ) {
     std::string levelPath = directory + "/" + std::to_string(level);
     std::filesystem::create_directories(levelPath);
@@ -33,7 +34,7 @@ std::string BlockSSTable::writeToFile(
 
     std::vector<BlockIndex> index;
     Block currentBlock;
-    BloomFilter bloom;
+    BloomFilter bloom = BloomFilter::forKeys(data.size(), bloomFalsePositiveRate);
 
     auto writeBlock = [&]() {
         std::vector<uint8_t> blockData = currentBlock.serialize();
@@ -320,8 +321,8 @@ const tablefs::TableFormat& BlockSSTable::format() {
             return scanFile(p.string(), start, end);
         },
         [](const std::filesystem::path& p) { return readAllFromFile(p.string()); },
-        [](const tablefs::TableData& data, const std::string& dir, int level) {
-            return writeToFile(data, dir, level);
+        [](const tablefs::TableData& data, const std::string& dir, int level, double bloomFpr) {
+            return writeToFile(data, dir, level, bloomFpr);
         },
     };
     return fmt;
@@ -353,7 +354,8 @@ std::vector<std::pair<std::string, std::string>> BlockSSTable::scanSSTable(
 void BlockSSTable::compactSSTables(
     const std::string& directory,
     const int& level,
-    const int& maxLevels
+    const int& maxLevels,
+    double bloomFalsePositiveRate
 ) {
-    tablefs::compactLevel(directory, format(), level, maxLevels);
+    tablefs::compactLevel(directory, format(), level, maxLevels, bloomFalsePositiveRate);
 }

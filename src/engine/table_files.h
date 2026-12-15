@@ -36,10 +36,20 @@ struct TableFormat {
     std::function<std::optional<std::string>(const std::filesystem::path&, const std::string& key)> lookup;
     std::function<Entries(const std::filesystem::path&, const std::string& start, const std::string& end)> scanRange;
     std::function<TableData(const std::filesystem::path&)> readAll;
-    std::function<std::string(const TableData&, const std::string& sstableDir, int level)> write;
+    std::function<std::string(const TableData&, const std::string& sstableDir, int level, double bloomFpr)> write;
 };
 
 bool isTombstone(const std::string& value);
+
+// ---- Read-path counters (process-wide; the engine is single-threaded) -----
+struct ReadStats {
+    std::uint64_t tablesConsidered = 0;  // tables whose bloom filter was checked
+    std::uint64_t bloomSkips = 0;        // ...and that the filter ruled out (no data read)
+    std::uint64_t tableLookups = 0;      // tables actually searched (index + block read)
+    std::uint64_t lookupMisses = 0;      // ...that did not contain the key (bloom false positives)
+};
+ReadStats readStats();
+void resetReadStats();
 
 // ---- Durable writes -------------------------------------------------------
 // A table is written to "<final>.tmp", fsynced, renamed into place, and the
@@ -89,6 +99,7 @@ TableData scanNewest(const std::string& sstableDir, const TableFormat& fmt,
 // When `level + 1` is the last level, its existing tables are merged in too.
 // Tombstones are kept unless no table outside the merge could hold an older
 // value for the key, i.e. unless the merge covers everything at and below `level + 1`.
-void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int level, int maxLevels);
+void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int level, int maxLevels,
+                  double bloomFpr);
 
 }  // namespace tablefs

@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 #include "engine/lsm_engine.h"
+#include "utils/bloom_filter.h"
+#include <iterator>
 
 namespace fs = std::filesystem;
 
@@ -317,4 +319,29 @@ TEST_P(StorageTest, LargeValuesSurviveFlush) {
     for (const auto& [k, v] : expected) correct += engine.get(k) == v;
     EXPECT_EQ(correct, 40);
     EXPECT_EQ(engine.scan(key(0), key(39)).size(), 40u);
+}
+
+// ---------------------------------------------------------------------------
+// Bug 6: every SSTable's bloom filter was 1,024 bits with 2 hashes regardless
+// of key count, so large tables had filters that were almost all ones.
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, BloomFilterOfLargeTableRejectsAbsentKeys) {
+    LSMEngine engine(dir, 100000, 3, blockFormat());
+    for (int i = 0; i < 10000; ++i) engine.put(key(i), "v");
+    engine.flush();
+    auto tables = tableFilesInLevel(0);
+    ASSERT_EQ(tables.size(), 1u);
+
+    std::ifstream in(tables[0].string() + ".bloom", std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    BloomFilter bloom;
+    bloom.deserialize(contents);
+
+    for (int i = 0; i < 10000; ++i) ASSERT_TRUE(bloom.mightContain(key(i))) << "no false negatives";
+    int falsePositives = 0;
+    for (int i = 0; i < 10000; ++i) falsePositives += bloom.mightContain("absent" + std::to_string(i));
+    // Target rate is 1%; allow for sampling noise.
+    EXPECT_LT(falsePositives, 200) << "false-positive rate " << falsePositives / 100.0 << "%";
 }

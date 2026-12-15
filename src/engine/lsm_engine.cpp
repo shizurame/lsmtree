@@ -5,12 +5,14 @@
 #include <algorithm>
 #include <map>
 
-LSMEngine::LSMEngine(const std::string& baseDir, int flushThreshold, int maxLevels, bool useBlockBasedFormat)
+LSMEngine::LSMEngine(const std::string& baseDir, int flushThreshold, int maxLevels, bool useBlockBasedFormat,
+                     double bloomFalsePositiveRate)
     : wal(baseDir + "/wal.log"),
       baseDir(baseDir),
       flushThreshold(flushThreshold),
       maxLevels(maxLevels),
-      useBlockBasedFormat(useBlockBasedFormat) {
+      useBlockBasedFormat(useBlockBasedFormat),
+      bloomFalsePositiveRate(bloomFalsePositiveRate) {
     tablefs::removeStaleTempFiles(getSSTableBaseDir());  // half-written tables from a crash
     WALWriter::replay(baseDir + "/wal.log", memTable);
 }
@@ -79,7 +81,7 @@ void LSMEngine::flush() {
     if (memTable.size() == 0) return;
     // The table is fsynced and renamed into place before the WAL is truncated,
     // so a crash at any point leaves the data in the WAL, the table, or both.
-    tableFormat().write(memTable.data(), getSSTableBaseDir(), 0);
+    tableFormat().write(memTable.data(), getSSTableBaseDir(), 0, bloomFalsePositiveRate);
     memTable.clear();
     wal.clear();
 }
@@ -107,7 +109,7 @@ void LSMEngine::runCompactionCascade() {
         );
 
         if (fileCount >= flushThreshold) {
-            tablefs::compactLevel(getSSTableBaseDir(), tableFormat(), i, maxLevels);
+            tablefs::compactLevel(getSSTableBaseDir(), tableFormat(), i, maxLevels, bloomFalsePositiveRate);
         }
     }
 }

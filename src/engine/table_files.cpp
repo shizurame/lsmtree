@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <system_error>
 
@@ -23,14 +24,15 @@ bool isAllDigits(const std::string& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
 }
 
+ReadStats g_readStats;
+
 // False only if the table's bloom filter proves the key is absent.
 bool bloomMightContain(const fs::path& table, const std::string& key) {
-    std::ifstream in(table.string() + ".bloom");
+    std::ifstream in(table.string() + ".bloom", std::ios::binary);
     if (!in.is_open()) return true;  // no filter: must read the table
-    std::string bits;
-    std::getline(in, bits);
+    const std::string contents((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     BloomFilter bloom;
-    bloom.deserialize(bits);
+    if (!bloom.deserialize(contents)) return true;  // unreadable filter: be safe, read the table
     return bloom.mightContain(key);
 }
 
@@ -58,6 +60,14 @@ void fsyncPathOrThrow(const fs::path& p, int flags) {
     }
 }
 }  // namespace
+
+ReadStats readStats() {
+    return g_readStats;
+}
+
+void resetReadStats() {
+    g_readStats = ReadStats{};
+}
 
 DurabilityStats durabilityStats() {
     return g_durability;
@@ -164,10 +174,16 @@ int nextTableId(const fs::path& levelDir, const std::string& ext) {
 
 std::optional<std::string> findNewest(const std::string& sstableDir, const TableFormat& fmt, const std::string& key) {
     for (const auto& table : listAllNewestFirst(sstableDir, fmt.ext)) {
-        if (!bloomMightContain(table.path, key)) continue;
+        ++g_readStats.tablesConsidered;
+        if (!bloomMightContain(table.path, key)) {
+            ++g_readStats.bloomSkips;
+            continue;
+        }
+        ++g_readStats.tableLookups;
         if (auto value = fmt.lookup(table.path, key)) {
             return value;  // may be a tombstone: the newest version decides
         }
+        ++g_readStats.lookupMisses;
     }
     return std::nullopt;
 }
@@ -183,7 +199,8 @@ TableData scanNewest(const std::string& sstableDir, const TableFormat& fmt,
     return merged;
 }
 
-void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int level, int maxLevels) {
+void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int level, int maxLevels,
+                  double bloomFpr) {
     const int target = level + 1;
     if (target >= maxLevels) return;  // the last level has nowhere to go
 
@@ -225,7 +242,7 @@ void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int lev
     // correctly (the inputs are in a newer position) and the next compaction
     // merges away.
     if (!merged.empty()) {
-        fmt.write(merged, sstableDir, target);
+        fmt.write(merged, sstableDir, target, bloomFpr);
     }
 
     std::vector<fs::path> touchedDirs;

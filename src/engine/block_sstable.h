@@ -16,7 +16,8 @@ public:
     static std::string writeToFile(
         const std::map<std::string, std::string>& data,
         const std::string& directory,
-        const int& level
+        const int& level,
+        double bloomFalsePositiveRate = 0.01
     );
 
     // Read a specific key from one SSTable file. Returns "" if absent or deleted.
@@ -58,7 +59,8 @@ public:
     static void compactSSTables(
         const std::string& directory,
         const int& level,
-        const int& maxLevels
+        const int& maxLevels,
+        double bloomFalsePositiveRate = 0.01
     );
 
     // Format hooks used by the engine and the shared read/compaction code.

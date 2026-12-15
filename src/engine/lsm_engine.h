@@ -7,7 +7,10 @@
 
 class LSMEngine {
 public:
-    LSMEngine(const std::string& baseDir, int flushThreshold, int maxLevels, bool useBlockBasedFormat = true);
+    // bloomFalsePositiveRate: target false-positive rate for each SSTable's bloom
+    // filter, which is sized from that table's key count.
+    LSMEngine(const std::string& baseDir, int flushThreshold, int maxLevels, bool useBlockBasedFormat = true,
+              double bloomFalsePositiveRate = 0.01);
 
     void put(const std::string& key, const std::string& value);
     std::string get(const std::string& key);
@@ -24,6 +27,7 @@ private:
     int flushThreshold;
     int maxLevels;
     bool useBlockBasedFormat;
+    double bloomFalsePositiveRate;
 
     void runCompactionCascade();
     std::string getSSTableBaseDir() const;

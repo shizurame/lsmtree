@@ -8,7 +8,7 @@
 #include <iostream>
 
 
-std::string SSTable::writeToFile(const std::map<std::string, std::string>& data, const std::string& directory, const int& level){
+std::string SSTable::writeToFile(const std::map<std::string, std::string>& data, const std::string& directory, const int& level, double bloomFalsePositiveRate){
     std::string path = directory + "/" + std::to_string(level);
     std::filesystem::create_directories(path);
     int sstable_id = getNextSSTableID(path);
@@ -23,7 +23,7 @@ std::string SSTable::writeToFile(const std::map<std::string, std::string>& data,
         throw std::runtime_error("Failed to open SSTable file: " + tmpTable.string());
     }
 
-    BloomFilter bloom;
+    BloomFilter bloom = BloomFilter::forKeys(data.size(), bloomFalsePositiveRate);
 
     for(const auto& [key,value] : data){
         file << key << "\t" << value << "\n";
@@ -126,8 +126,8 @@ const tablefs::TableFormat& SSTable::format() {
             return scanFile(p.string(), start, end);
         },
         [](const std::filesystem::path& p) { return readAllFromFile(p.string()); },
-        [](const tablefs::TableData& data, const std::string& dir, int level) {
-            return writeToFile(data, dir, level);
+        [](const tablefs::TableData& data, const std::string& dir, int level, double bloomFpr) {
+            return writeToFile(data, dir, level, bloomFpr);
         },
     };
     return fmt;
@@ -149,6 +149,6 @@ std::vector<std::pair<std::string, std::string>> SSTable::scanSSTable(const std:
     return out;
 }
 
-void SSTable::compactSSTables(const std::string& directory, const int& level, const int& maxLevels){
-    tablefs::compactLevel(directory, format(), level, maxLevels);
+void SSTable::compactSSTables(const std::string& directory, const int& level, const int& maxLevels, double bloomFalsePositiveRate){
+    tablefs::compactLevel(directory, format(), level, maxLevels, bloomFalsePositiveRate);
 }
