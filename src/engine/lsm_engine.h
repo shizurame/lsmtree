@@ -2,6 +2,7 @@
 
 #include "memtable.h"
 #include "wal_writer.h"
+#include "table_files.h"
 #include <vector>
 
 class LSMEngine {
@@ -26,4 +27,5 @@ private:
 
     void runCompactionCascade();
     std::string getSSTableBaseDir() const;
+    const tablefs::TableFormat& tableFormat() const;
 };

@@ -210,74 +210,128 @@ int BlockSSTable::findBlockForKey(
     return result;
 }
 
-std::string BlockSSTable::readFromFile(
+std::optional<std::string> BlockSSTable::lookupInFile(
     const std::string& filename,
     const std::string& key
 ) {
     Footer footer = readFooter(filename);
     if (footer.magicNumber != Footer::MAGIC) {
-        return "";
+        return std::nullopt;
     }
 
     std::vector<BlockIndex> index = readIndex(filename, footer);
     int blockIdx = findBlockForKey(index, key);
 
     if (blockIdx < 0 || blockIdx >= static_cast<int>(index.size())) {
-        return "";
+        return std::nullopt;
     }
 
-    // Read the specific block
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
-        return "";
+        return std::nullopt;
     }
 
     const BlockIndex& blockIndex = index[blockIdx];
-    file.seekg(blockIndex.offset);
+    file.seekg(static_cast<std::streamoff>(blockIndex.offset));
 
     std::vector<uint8_t> blockData(blockIndex.size);
     file.read(reinterpret_cast<char*>(blockData.data()), blockIndex.size);
-    file.close();
 
-    Block block = Block::deserialize(blockData);
-    auto result = block.find(key);
+    return Block::deserialize(blockData).find(key);
+}
 
-    if (result.has_value() && result.value() != MemTable::TOMBSTONE) {
-        return result.value();
+std::string BlockSSTable::readFromFile(
+    const std::string& filename,
+    const std::string& key
+) {
+    auto value = lookupInFile(filename, key);
+    if (!value || tablefs::isTombstone(*value)) {
+        return "";
+    }
+    return *value;
+}
+
+tablefs::Entries BlockSSTable::scanFile(
+    const std::string& filename,
+    const std::string& startKey,
+    const std::string& endKey
+) {
+    tablefs::Entries out;
+    Footer footer = readFooter(filename);
+    if (footer.magicNumber != Footer::MAGIC) return out;
+
+    std::vector<BlockIndex> index = readIndex(filename, footer);
+    std::ifstream infile(filename, std::ios::binary);
+    if (!infile.is_open()) return out;
+
+    for (const auto& blockIdx : index) {
+        // Skip blocks that don't overlap with the range
+        if (blockIdx.lastKey < startKey || blockIdx.firstKey > endKey) {
+            continue;
+        }
+        infile.seekg(static_cast<std::streamoff>(blockIdx.offset));
+        std::vector<uint8_t> blockData(blockIdx.size);
+        infile.read(reinterpret_cast<char*>(blockData.data()), blockIdx.size);
+
+        const Block block = Block::deserialize(blockData);  // keep alive while iterating
+        for (const auto& [key, value] : block.getEntries()) {
+            if (key >= startKey && key <= endKey) {
+                out.emplace_back(key, value);
+            }
+        }
+    }
+    return out;
+}
+
+tablefs::TableData BlockSSTable::readAllFromFile(const std::string& filename) {
+    tablefs::TableData out;
+    Footer footer = readFooter(filename);
+    if (footer.magicNumber != Footer::MAGIC) {
+        throw std::runtime_error("Corrupt or unreadable SSTable: " + filename);
     }
 
-    return "";
+    std::vector<BlockIndex> index = readIndex(filename, footer);
+    std::ifstream infile(filename, std::ios::binary);
+    if (!infile.is_open()) {
+        throw std::runtime_error("Failed to open SSTable: " + filename);
+    }
+
+    for (const auto& blockIdx : index) {
+        infile.seekg(static_cast<std::streamoff>(blockIdx.offset));
+        std::vector<uint8_t> blockData(blockIdx.size);
+        infile.read(reinterpret_cast<char*>(blockData.data()), blockIdx.size);
+        const Block block = Block::deserialize(blockData);  // keep alive while iterating
+        for (const auto& [key, value] : block.getEntries()) {
+            out.emplace(key, value);
+        }
+    }
+    return out;
+}
+
+const tablefs::TableFormat& BlockSSTable::format() {
+    static const tablefs::TableFormat fmt{
+        ".blk",
+        [](const std::filesystem::path& p, const std::string& key) { return lookupInFile(p.string(), key); },
+        [](const std::filesystem::path& p, const std::string& start, const std::string& end) {
+            return scanFile(p.string(), start, end);
+        },
+        [](const std::filesystem::path& p) { return readAllFromFile(p.string()); },
+        [](const tablefs::TableData& data, const std::string& dir, int level) {
+            return writeToFile(data, dir, level);
+        },
+    };
+    return fmt;
 }
 
 std::string BlockSSTable::findInBlockSSTable(
     const std::string& directory,
     const std::string& key
 ) {
-    // Search order: level 0 first, then deeper levels; newest (highest id) first within a level.
-    const auto files = tablefs::listAllNewestFirst(directory, ".blk");
-
-    for (const auto& file : files) {
-        // Check bloom filter first
-        std::string bloomPath = file.path.string() + ".bloom";
-        BloomFilter bloom;
-
-        if (std::ifstream bloomIn(bloomPath); bloomIn.is_open()) {
-            std::string bits;
-            std::getline(bloomIn, bits);
-            bloom.deserialize(bits);
-
-            if (!bloom.mightContain(key)) {
-                continue;  // Skip this file
-            }
-        }
-
-        std::string value = readFromFile(file.path.string(), key);
-        if (!value.empty()) {
-            return value;
-        }
+    auto value = tablefs::findNewest(directory, format(), key);
+    if (!value || tablefs::isTombstone(*value)) {
+        return "";
     }
-
-    return "";
+    return *value;
 }
 
 std::vector<std::pair<std::string, std::string>> BlockSSTable::scanSSTable(
@@ -285,107 +339,17 @@ std::vector<std::pair<std::string, std::string>> BlockSSTable::scanSSTable(
     const std::string& startKey,
     const std::string& endKey
 ) {
-    std::map<std::string, std::string> results;
-
-    // Newest tables first, so the first value seen for a key is the current one.
-    const auto files = tablefs::listAllNewestFirst(directory, ".blk");
-
-    for (const auto& file : files) {
-        Footer footer = readFooter(file.path.string());
-        if (footer.magicNumber != Footer::MAGIC) continue;
-
-        std::vector<BlockIndex> index = readIndex(file.path.string(), footer);
-
-        std::ifstream infile(file.path, std::ios::binary);
-        if (!infile.is_open()) continue;
-
-        for (const auto& blockIdx : index) {
-            // Skip blocks that don't overlap with our range
-            if (blockIdx.lastKey < startKey || blockIdx.firstKey > endKey) {
-                continue;
-            }
-
-            // Read block
-            infile.seekg(blockIdx.offset);
-            std::vector<uint8_t> blockData(blockIdx.size);
-            infile.read(reinterpret_cast<char*>(blockData.data()), blockIdx.size);
-
-            Block block = Block::deserialize(blockData);
-
-            for (const auto& [key, value] : block.getEntries()) {
-                if (key >= startKey && key <= endKey) {
-                    // Only add if not already present (newer values take precedence)
-                    if (results.find(key) == results.end() && value != MemTable::TOMBSTONE) {
-                        results[key] = value;
-                    }
-                }
-            }
-        }
-
-        infile.close();
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto& [key, value] : tablefs::scanNewest(directory, format(), startKey, endKey)) {
+        if (!tablefs::isTombstone(value)) out.emplace_back(key, std::move(value));
     }
-
-    // Convert to vector
-    std::vector<std::pair<std::string, std::string>> resultVec;
-    for (const auto& [key, value] : results) {
-        resultVec.emplace_back(key, value);
-    }
-
-    return resultVec;
+    return out;
 }
 
 void BlockSSTable::compactSSTables(
     const std::string& directory,
-    const int& level
+    const int& level,
+    const int& maxLevels
 ) {
-    std::map<std::string, std::string> latestData;
-
-    std::string levelDir = directory + "/" + std::to_string(level);
-    if (!std::filesystem::exists(levelDir)) {
-        return;
-    }
-
-    // Newest first (highest id), so the first value seen for a key is the current one.
-    const auto files = tablefs::listLevel(directory, level, ".blk");
-
-    // Read all blocks from all files
-    for (const auto& file : files) {
-        Footer footer = readFooter(file.path.string());
-        if (footer.magicNumber != Footer::MAGIC) continue;
-
-        std::vector<BlockIndex> index = readIndex(file.path.string(), footer);
-
-        std::ifstream infile(file.path, std::ios::binary);
-        if (!infile.is_open()) continue;
-
-        for (const auto& blockIdx : index) {
-            infile.seekg(blockIdx.offset);
-            std::vector<uint8_t> blockData(blockIdx.size);
-            infile.read(reinterpret_cast<char*>(blockData.data()), blockIdx.size);
-
-            Block block = Block::deserialize(blockData);
-
-            for (const auto& [key, value] : block.getEntries()) {
-                // Only add if not already present (first occurrence from newest file wins)
-                if (latestData.find(key) == latestData.end()) {
-                    if (value != MemTable::TOMBSTONE) {
-                        latestData[key] = value;
-                    }
-                }
-            }
-        }
-
-        infile.close();
-    }
-
-    // Delete old files
-    for (const auto& file : files) {
-        std::filesystem::remove(file.path);
-        std::filesystem::remove(file.path.string() + ".bloom");
-    }
-
-    // Write compacted data to next level
-    if (!latestData.empty()) {
-        writeToFile(latestData, directory, level + 1);
-    }
+    tablefs::compactLevel(directory, format(), level, maxLevels);
 }

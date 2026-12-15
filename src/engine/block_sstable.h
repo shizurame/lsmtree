@@ -3,6 +3,9 @@
 #include <string>
 #include <map>
 #include <vector>
+#include <optional>
+#include <filesystem>
+#include "table_files.h"
 #include <cstdint>
 #include <cstddef>
 
@@ -16,30 +19,50 @@ public:
         const int& level
     );
 
-    // Read a specific key from a block-based SSTable file
+    // Read a specific key from one SSTable file. Returns "" if absent or deleted.
     static std::string readFromFile(
         const std::string& filename,
         const std::string& key
     );
 
-    // Find a key across all block-based SSTables in a directory
+    // Raw value for key in one file (tombstones included); nullopt if the file lacks the key.
+    static std::optional<std::string> lookupInFile(
+        const std::string& filename,
+        const std::string& key
+    );
+
+    // Raw entries of one file in [startKey, endKey] (tombstones included).
+    static tablefs::Entries scanFile(
+        const std::string& filename,
+        const std::string& startKey,
+        const std::string& endKey
+    );
+
+    // Every raw entry of one file (tombstones included).
+    static tablefs::TableData readAllFromFile(const std::string& filename);
+
+    // Find a key across all levels (L0 first, newest file first). "" if absent or deleted.
     static std::string findInBlockSSTable(
         const std::string& directory,
         const std::string& key
     );
 
-    // Scan a range of keys from block-based SSTables
+    // Scan a range of keys across all levels. Deleted keys are omitted.
     static std::vector<std::pair<std::string, std::string>> scanSSTable(
         const std::string& directory,
         const std::string& startKey,
         const std::string& endKey
     );
 
-    // Compact block-based SSTables at a given level
+    // Merge all SSTables at `level` into `level + 1` (see tablefs::compactLevel).
     static void compactSSTables(
         const std::string& directory,
-        const int& level
+        const int& level,
+        const int& maxLevels
     );
+
+    // Format hooks used by the engine and the shared read/compaction code.
+    static const tablefs::TableFormat& format();
 
 private:
     // Block index entry

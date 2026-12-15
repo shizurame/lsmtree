@@ -165,3 +165,80 @@ TEST_P(StorageTest, LowerLevelWinsOverDeeperLevelRegardlessOfMtime) {
     ASSERT_EQ(results.size(), 1u);
     EXPECT_EQ(results[0].second, "new");
 }
+
+// ---------------------------------------------------------------------------
+// Bug 3: deleted keys resurrected. Reads treated a tombstone as "not here, keep
+// looking", and compaction dropped tombstones while older values still existed
+// in other tables.
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, DeleteShadowsValueInDeeperLevel) {
+    LSMEngine engine(dir, 2, 3, blockFormat());
+    engine.put("k", "v1");
+    engine.put("p1", "x");  // flush
+    engine.put("p2", "x");
+    engine.put("p3", "x");  // flush
+    engine.manualCompact(); // "k"="v1" moves below level 0
+    engine.remove("k");
+    engine.put("p4", "x");  // flush: tombstone for "k" in level 0
+
+    EXPECT_EQ(engine.get("k"), "");
+    EXPECT_TRUE(engine.scan("k", "k").empty());
+}
+
+TEST_P(StorageTest, DeleteSurvivesFurtherCompactionAndRestart) {
+    {
+        LSMEngine engine(dir, 2, 3, blockFormat());
+        engine.put("k", "v1");
+        engine.put("p1", "x");  // flush
+        engine.put("p2", "x");
+        engine.put("p3", "x");  // flush
+        engine.manualCompact();
+        engine.remove("k");
+        engine.put("p4", "x");  // flush
+        engine.put("p5", "x");
+        engine.put("p6", "x");  // flush
+        engine.manualCompact(); // tombstone and old value are compacted again
+        EXPECT_EQ(engine.get("k"), "");
+        EXPECT_TRUE(engine.scan("a", "z").size() == 6u);  // p1..p6, not k
+    }
+    LSMEngine engine(dir, 2, 3, blockFormat());
+    EXPECT_EQ(engine.get("k"), "");
+    for (const auto& [k, v] : engine.scan("a", "z")) EXPECT_NE(k, "k");
+}
+
+TEST_P(StorageTest, DeleteInNewerFileOfSameLevelSurvivesCompaction) {
+    LSMEngine engine(dir, 2, 3, blockFormat());
+    engine.put("k", "v1");
+    engine.put("p1", "x");  // flush: level 0, id 1
+    engine.remove("k");
+    engine.put("p2", "x");  // flush: level 0, id 2 holds the tombstone
+    EXPECT_EQ(engine.get("k"), "");
+
+    engine.manualCompact();
+    EXPECT_EQ(engine.get("k"), "");
+    EXPECT_TRUE(engine.scan("k", "k").empty());
+}
+
+TEST_P(StorageTest, ScanHidesKeyDeletedInMemTable) {
+    LSMEngine engine(dir, 100, 3, blockFormat());
+    engine.put("k", "v1");
+    engine.flush();
+    engine.remove("k");  // tombstone only in the MemTable
+
+    EXPECT_EQ(engine.get("k"), "");
+    EXPECT_TRUE(engine.scan("a", "z").empty());
+}
+
+TEST_P(StorageTest, TombstonesAreDroppedWhenCompactedIntoLastLevel) {
+    LSMEngine engine(dir, 2, 2, blockFormat());  // level 1 is the last level
+    engine.put("k", "v");
+    engine.put("p1", "x");  // flush
+    engine.remove("k");
+    engine.remove("p1");    // flush: both keys deleted
+    engine.manualCompact();
+
+    EXPECT_EQ(engine.get("k"), "");
+    EXPECT_EQ(engine.get("p1"), "");
+    EXPECT_TRUE(tableFiles().empty()) << "nothing live remains, so no table should be written";
+}

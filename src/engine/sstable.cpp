@@ -42,121 +42,99 @@ int SSTable::getNextSSTableID(const std::string& directory) {
 }
 
 
-std::string SSTable::readFromFile(const std::string& filename, const std::string& key){
+namespace {
+
+// Splits "key<TAB>value". The value may be empty.
+bool parseLine(const std::string& line, std::string& key, std::string& value) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos) return false;
+    key = line.substr(0, tab);
+    value = line.substr(tab + 1);
+    return true;
+}
+
+}  // namespace
+
+std::optional<std::string> SSTable::lookupInFile(const std::string& filename, const std::string& key){
     std::ifstream file(filename);
     if (!file.is_open()) {
         std::cerr << "Warning: Could not open SSTable file: " << filename << std::endl;
-        return "";
+        return std::nullopt;
     }
 
-    std::string line;
-    while(std::getline(file,line)){
-        std::istringstream iss(line);
-        std::string curr_key,curr_value;
-        if(std::getline(iss,curr_key,'\t') && std::getline(iss,curr_value)){
-            if(curr_key == key && curr_value!=MemTable::TOMBSTONE){
-                return curr_value;
-            }
-        }
+    std::string line, currKey, currValue;
+    while (std::getline(file, line)) {
+        if (!parseLine(line, currKey, currValue)) continue;
+        if (currKey == key) return currValue;
+        if (currKey > key) break;  // entries are sorted
     }
-    return "";
+    return std::nullopt;
+}
+
+std::string SSTable::readFromFile(const std::string& filename, const std::string& key){
+    auto value = lookupInFile(filename, key);
+    if (!value || tablefs::isTombstone(*value)) {
+        return "";
+    }
+    return *value;
+}
+
+tablefs::Entries SSTable::scanFile(const std::string& filename, const std::string& startKey, const std::string& endKey) {
+    tablefs::Entries out;
+    std::ifstream file(filename);
+    std::string line, key, value;
+    while (std::getline(file, line)) {
+        if (!parseLine(line, key, value)) continue;
+        if (key > endKey) break;
+        if (key >= startKey) out.emplace_back(key, value);
+    }
+    return out;
+}
+
+tablefs::TableData SSTable::readAllFromFile(const std::string& filename) {
+    std::ifstream file(filename);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open SSTable: " + filename);
+    }
+    tablefs::TableData out;
+    std::string line, key, value;
+    while (std::getline(file, line)) {
+        if (parseLine(line, key, value)) out.emplace(key, value);
+    }
+    return out;
+}
+
+const tablefs::TableFormat& SSTable::format() {
+    static const tablefs::TableFormat fmt{
+        ".dat",
+        [](const std::filesystem::path& p, const std::string& key) { return lookupInFile(p.string(), key); },
+        [](const std::filesystem::path& p, const std::string& start, const std::string& end) {
+            return scanFile(p.string(), start, end);
+        },
+        [](const std::filesystem::path& p) { return readAllFromFile(p.string()); },
+        [](const tablefs::TableData& data, const std::string& dir, int level) {
+            return writeToFile(data, dir, level);
+        },
+    };
+    return fmt;
 }
 
 std::string SSTable::findInSSTable(const std::string& directory, const std::string& key){
-    // Search order: level 0 first, then deeper levels; newest (highest id) first within a level.
-    const auto files = tablefs::listAllNewestFirst(directory, ".dat");
-
-    for(const auto& file : files){
-        std::string bloomPath = file.path.string() + ".bloom";
-        BloomFilter bloom;
-
-        if(std::ifstream bloomIn(bloomPath); bloomIn.is_open()){
-            std::string bits;
-            std::getline(bloomIn,bits);
-            bloom.deserialize(bits);
-        }else{
-            std::cerr << "Could not open bloom file " << bloomPath << std::endl;
-        }
-
-        if(bloom.mightContain(key)){
-            if(const std::string value = readFromFile(file.path.string(), key); !value.empty()){
-                return value;
-            }
-        }
+    auto value = tablefs::findNewest(directory, format(), key);
+    if (!value || tablefs::isTombstone(*value)) {
+        return "";
     }
-
-    return "";
+    return *value;
 }
 
 std::vector<std::pair<std::string, std::string>> SSTable::scanSSTable(const std::string& directory, const std::string& startKey, const std::string& endKey) {
-    std::map<std::string, std::string> results;  // Use map to handle duplicates (newest wins)
-
-    // Newest tables first, so the first value seen for a key is the current one.
-    const auto files = tablefs::listAllNewestFirst(directory, ".dat");
-
-    // Scan through all SSTables
-    for(const auto& file : files){
-        std::ifstream infile(file.path);
-        if (!infile.is_open()) continue;
-
-        std::string line;
-        while(std::getline(infile, line)){
-            std::istringstream iss(line);
-            std::string key, value;
-            if(std::getline(iss, key, '\t') && std::getline(iss, value)){
-                // Check if key is in range
-                if(key >= startKey && key <= endKey){
-                    // Only add if not already present (newer values take precedence)
-                    if(results.find(key) == results.end() && value != MemTable::TOMBSTONE){
-                        results[key] = value;
-                    }
-                }
-            }
-        }
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto& [key, value] : tablefs::scanNewest(directory, format(), startKey, endKey)) {
+        if (!tablefs::isTombstone(value)) out.emplace_back(key, std::move(value));
     }
-
-    // Convert map to vector
-    std::vector<std::pair<std::string, std::string>> resultVec;
-    for(const auto& [key, value] : results){
-        resultVec.emplace_back(key, value);
-    }
-
-    return resultVec;
+    return out;
 }
 
-void SSTable::compactSSTables(const std::string& directory, const int& level){
-    std::map<std::string, std::string> latestData;
-
-    std::string levelDir = directory + "/" + std::to_string(level);
-    if (!std::filesystem::exists(levelDir)) {
-        std::cerr << "Warning: Level directory does not exist: " << levelDir << std::endl;
-        return;
-    }
-
-    // Newest first (highest id), so the first value seen for a key is the current one.
-    const auto files = tablefs::listLevel(directory, level, ".dat");
-
-    for(const auto& file : files){
-        std::ifstream infile(file.path);
-        std::string line;
-
-        while(std::getline(infile,line)){
-            std::string key, value;
-            if(std::istringstream iss(line); std::getline(iss,key,'\t') && std::getline(iss,value)){
-                // Only insert if key doesn't exist (first occurrence from newest file wins)
-                if(latestData.find(key)==latestData.end()){
-                    if(value!=MemTable::TOMBSTONE){
-                        latestData[key] = value;
-                    }
-                }
-            }
-        }
-    }
-    
-    for(const auto& file:files){
-        std::filesystem::remove(file.path);
-        std::filesystem::remove(file.path.string() + ".bloom");
-    }
-
-    writeToFile(latestData, directory, level+1);
+void SSTable::compactSSTables(const std::string& directory, const int& level, const int& maxLevels){
+    tablefs::compactLevel(directory, format(), level, maxLevels);
 }

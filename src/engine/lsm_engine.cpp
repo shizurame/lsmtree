@@ -3,6 +3,7 @@
 #include "block_sstable.h"
 #include <filesystem>
 #include <algorithm>
+#include <map>
 
 LSMEngine::LSMEngine(const std::string& baseDir, int flushThreshold, int maxLevels, bool useBlockBasedFormat)
     : wal(baseDir + "/wal.log"),
@@ -25,50 +26,43 @@ void LSMEngine::put(const std::string& key, const std::string& value) {
     }
 }
 
+const tablefs::TableFormat& LSMEngine::tableFormat() const {
+    return useBlockBasedFormat ? BlockSSTable::format() : SSTable::format();
+}
+
 std::string LSMEngine::get(const std::string& key) {
+    // Newest data first: MemTable, then SSTables (L0 -> Ln, newest file first).
+    // The first version found decides; a tombstone means "deleted", not "keep looking".
     if (auto optValue = memTable.get(key); optValue.has_value()) {
-        return optValue.value();  // Can be "" (tombstone)
+        return optValue.value();  // "" for a tombstone
     }
 
-    if (useBlockBasedFormat) {
-        return BlockSSTable::findInBlockSSTable(getSSTableBaseDir(), key);
-    } else {
-        return SSTable::findInSSTable(getSSTableBaseDir(), key);
+    auto value = tablefs::findNewest(getSSTableBaseDir(), tableFormat(), key);
+    if (!value || tablefs::isTombstone(*value)) {
+        return "";
     }
+    return *value;
 }
 
 std::vector<std::pair<std::string, std::string>> LSMEngine::scan(const std::string& startKey, const std::string& endKey) {
-    // First, get results from MemTable
-    auto results = memTable.scan(startKey, endKey);
+    if (endKey < startKey) return {};
 
-    // Convert to map for merging (newest data from MemTable takes precedence)
-    std::map<std::string, std::string> mergedResults;
-    for (const auto& [key, value] : results) {
-        mergedResults[key] = value;
+    // Raw MemTable entries (tombstones included) take precedence over SSTables.
+    std::map<std::string, std::string> merged;
+    const auto& mem = memTable.data();
+    for (auto it = mem.lower_bound(startKey), end = mem.upper_bound(endKey); it != end; ++it) {
+        merged.emplace(it->first, it->second);
     }
 
-    // Then scan SSTables
-    std::vector<std::pair<std::string, std::string>> sstableResults;
-    if (useBlockBasedFormat) {
-        sstableResults = BlockSSTable::scanSSTable(getSSTableBaseDir(), startKey, endKey);
-    } else {
-        sstableResults = SSTable::scanSSTable(getSSTableBaseDir(), startKey, endKey);
+    for (auto& [key, value] : tablefs::scanNewest(getSSTableBaseDir(), tableFormat(), startKey, endKey)) {
+        merged.try_emplace(key, std::move(value));
     }
 
-    // Merge SSTable results (only add if not already in MemTable)
-    for (const auto& [key, value] : sstableResults) {
-        if (mergedResults.find(key) == mergedResults.end()) {
-            mergedResults[key] = value;
-        }
+    std::vector<std::pair<std::string, std::string>> results;
+    for (auto& [key, value] : merged) {
+        if (!tablefs::isTombstone(value)) results.emplace_back(key, std::move(value));
     }
-
-    // Convert back to vector (already sorted due to map)
-    std::vector<std::pair<std::string, std::string>> finalResults;
-    for (const auto& [key, value] : mergedResults) {
-        finalResults.emplace_back(key, value);
-    }
-
-    return finalResults;
+    return results;
 }
 
 void LSMEngine::remove(const std::string& key) {
@@ -113,11 +107,7 @@ void LSMEngine::runCompactionCascade() {
         );
 
         if (fileCount >= flushThreshold) {
-            if (useBlockBasedFormat) {
-                BlockSSTable::compactSSTables(getSSTableBaseDir(), i);
-            } else {
-                SSTable::compactSSTables(getSSTableBaseDir(), i);
-            }
+            tablefs::compactLevel(getSSTableBaseDir(), tableFormat(), i, maxLevels);
         }
     }
 }
