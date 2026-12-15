@@ -345,3 +345,20 @@ TEST_P(StorageTest, BloomFilterOfLargeTableRejectsAbsentKeys) {
     // Target rate is 1%; allow for sampling noise.
     EXPECT_LT(falsePositives, 200) << "false-positive rate " << falsePositives / 100.0 << "%";
 }
+
+// ---------------------------------------------------------------------------
+// Compaction only ran when the CLI called autoCompact(), and its trigger reused
+// flushThreshold as a file count, so through the engine API level 0 grew by one
+// table per flush and every lookup got slower.
+// ---------------------------------------------------------------------------
+
+TEST_P(StorageTest, FlushTriggersCompactionSoTableCountStaysBounded) {
+    LSMEngine engine(dir, 10, 4, blockFormat());
+    for (int i = 0; i < 2000; ++i) engine.put(key(i), "v" + std::to_string(i));  // 200 flushes
+
+    EXPECT_LT(tableFilesInLevel(0).size(), 4u) << "level 0 should be compacted at 4 tables";
+    EXPECT_LE(tableFiles().size(), 10u) << "total tables should stay bounded";
+    int correct = 0;
+    for (int i = 0; i < 2000; ++i) correct += engine.get(key(i)) == "v" + std::to_string(i);
+    EXPECT_EQ(correct, 2000);
+}

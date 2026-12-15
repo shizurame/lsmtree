@@ -3,9 +3,13 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <stdexcept>
 
 WALWriter::WALWriter(const std::string& filename) : filename(filename) {
     walFile.open(filename, std::ios::app);
+    if (!walFile.is_open()) {
+        throw std::runtime_error("Failed to open WAL: " + filename);
+    }
     walFile << std::unitbuf;
 }
 

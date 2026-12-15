@@ -5,14 +5,23 @@
 #include <algorithm>
 #include <map>
 
+namespace {
+// Creates baseDir before the WAL (a member) is opened inside it.
+std::string walPathIn(const std::string& baseDir) {
+    std::filesystem::create_directories(baseDir);
+    return baseDir + "/wal.log";
+}
+}  // namespace
+
 LSMEngine::LSMEngine(const std::string& baseDir, int flushThreshold, int maxLevels, bool useBlockBasedFormat,
-                     double bloomFalsePositiveRate)
-    : wal(baseDir + "/wal.log"),
+                     double bloomFalsePositiveRate, int compactionTrigger)
+    : wal(walPathIn(baseDir)),
       baseDir(baseDir),
       flushThreshold(flushThreshold),
       maxLevels(maxLevels),
       useBlockBasedFormat(useBlockBasedFormat),
-      bloomFalsePositiveRate(bloomFalsePositiveRate) {
+      bloomFalsePositiveRate(bloomFalsePositiveRate),
+      compactionTrigger(compactionTrigger < 2 ? 2 : compactionTrigger) {
     tablefs::removeStaleTempFiles(getSSTableBaseDir());  // half-written tables from a crash
     WALWriter::replay(baseDir + "/wal.log", memTable);
 }
@@ -84,31 +93,24 @@ void LSMEngine::flush() {
     tableFormat().write(memTable.data(), getSSTableBaseDir(), 0, bloomFalsePositiveRate);
     memTable.clear();
     wal.clear();
+    runCompactionCascade(/*force=*/false);
 }
 
 void LSMEngine::manualCompact() {
-    runCompactionCascade();
+    runCompactionCascade(/*force=*/true);
 }
 
 void LSMEngine::autoCompact() {
-    runCompactionCascade();
+    runCompactionCascade(/*force=*/false);
 }
 
-void LSMEngine::runCompactionCascade() {
+void LSMEngine::runCompactionCascade(bool force) {
+    // Level by level, so a merge into level i+1 is considered for i+1 in the same pass.
     for (int i = 0; i < maxLevels - 1; ++i) {
-        std::string levelDir = getSSTableBaseDir() + "/" + std::to_string(i);
-        if (!std::filesystem::exists(levelDir)) continue;
-
-        std::string fileExtension = useBlockBasedFormat ? ".blk" : ".dat";
-        const int fileCount = std::count_if(
-            std::filesystem::directory_iterator(levelDir),
-            std::filesystem::directory_iterator{},
-            [&fileExtension](const auto& entry) {
-                return entry.path().extension() == fileExtension;
-            }
-        );
-
-        if (fileCount >= flushThreshold) {
+        const auto tables = tablefs::listLevel(getSSTableBaseDir(), i, tableFormat().ext);
+        const bool due = force ? !tables.empty()
+                               : tables.size() >= static_cast<std::size_t>(compactionTrigger);
+        if (due) {
             tablefs::compactLevel(getSSTableBaseDir(), tableFormat(), i, maxLevels, bloomFalsePositiveRate);
         }
     }
