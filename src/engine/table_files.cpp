@@ -245,8 +245,13 @@ void compactLevel(const std::string& sstableDir, const TableFormat& fmt, int lev
         fmt.write(merged, sstableDir, target, bloomFpr);
     }
 
+    // Delete oldest input first. If the process dies part-way, the inputs left
+    // behind are always the newest ones, so for any key the first version a read
+    // finds is still the newest. (Deleting newest-first could leave an older
+    // input in front of the output and serve a stale value.)
     std::vector<fs::path> touchedDirs;
-    for (const auto& table : inputs) {
+    for (auto it = inputs.rbegin(); it != inputs.rend(); ++it) {
+        const TableFile& table = *it;
         fs::remove(table.path);
         fs::remove(table.path.string() + ".bloom");
         const fs::path dir = table.path.parent_path();
